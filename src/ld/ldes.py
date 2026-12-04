@@ -8,7 +8,7 @@ from typing import Callable
 import torch
 from torch import Tensor
 
-from ._geometry import _ObliqueModule, _center, _split
+from ._geometry import _ObliqueModule, _center, _split, _validated_step_size
 
 
 class LdEs(_ObliqueModule):
@@ -33,10 +33,7 @@ class LdEs(_ObliqueModule):
         differentiates ``L(H)`` directly (`1F/1B`). Proposed tensors are validated for finiteness
         and feasibility without re-scoring ``objective`` at the committed endpoint.
         """
-        if not isinstance(probe, bool):
-            raise TypeError("probe must be an explicit bool")
-        if not math.isfinite(step_size) or step_size <= 0:
-            raise ValueError("step_size must be finite and positive")
+        step_size = _validated_step_size(step_size, probe)
         h = h.detach()
         flat = h.reshape(-1, h.shape[-1])
         n, d = flat.shape
@@ -63,7 +60,7 @@ class LdEs(_ObliqueModule):
             def loss_fn(th: Tensor) -> Tensor:
                 return 0.5 * objective(*_split(hp, th)) + 0.5 * objective(*_split(hm, th))
 
-        cur, cand = self._propose(loss_fn, float(step_size))
+        cur, cand = self._propose(loss_fn, step_size)
         if cand is not None:
             self._commit(cand, zero_vel=False)
         return cur

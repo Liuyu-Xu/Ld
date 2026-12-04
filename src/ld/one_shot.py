@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 import torch
 from torch import Tensor, nn
 
-from ._geometry import _center
+from ._geometry import _center, _clip_tilt
 
 
 class NoFeasibleAnchor(ValueError):
@@ -42,11 +42,6 @@ def _tilt_coordinates(p: Tensor, rank: int) -> tuple[Tensor, Tensor]:
     t = p @ u - u
     # Remove the roundoff component along the basis.
     return u, t - u @ (u.mT @ t)
-
-
-def _clip_tilt(t: Tensor, cap: float) -> Tensor:
-    length = float(torch.linalg.vector_norm(t, dtype=torch.float64))
-    return t * (cap / length) if length > cap else t
 
 
 class OneShotLd(nn.Module):

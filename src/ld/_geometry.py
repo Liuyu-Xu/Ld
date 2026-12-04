@@ -10,6 +10,14 @@ import torch
 from torch import Tensor, nn
 
 
+def _validated_step_size(step_size: float, probe: bool) -> float:
+    if not isinstance(probe, bool):
+        raise TypeError("probe must be an explicit bool")
+    if not math.isfinite(step_size) or step_size <= 0:
+        raise ValueError("step_size must be finite and positive")
+    return float(step_size)
+
+
 def _qr_pos(x: Tensor) -> tuple[Tensor, Tensor]:
     q, r = torch.linalg.qr(x)
     signs = torch.where(r.diagonal() < 0, -1.0, 1.0).to(dtype=x.dtype)
@@ -26,6 +34,11 @@ def _split(h: Tensor, theta: Tensor) -> tuple[Tensor, Tensor]:
     v = u if len(theta) == 1 else (u + theta[1])
     a = (h @ v) @ u.mT
     return a, h - a
+
+
+def _clip_tilt(t: Tensor, cap: float) -> Tensor:
+    length = float(torch.linalg.vector_norm(t, dtype=torch.float64))
+    return t * (cap / length) if length > cap else t
 
 
 def _project_tangent(u: Tensor, raw: Tensor) -> Tensor:

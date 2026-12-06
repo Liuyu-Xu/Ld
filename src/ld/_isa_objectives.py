@@ -33,7 +33,14 @@ def _hsic(a, b):
     return (joint_mean - 2 * row_product + grand_product).mean()
 
 
+def _flat_branches(a, b):
+    if a.ndim < 2 or a.shape != b.shape:
+        raise ValueError("both branches must have the same shape with sample and feature axes")
+    return a.flatten(end_dim=-2), b.flatten(end_dim=-2)
+
+
 def _full_hsic(a, b):
+    a, b = _flat_branches(a, b)
     n, d = a.shape
     if n < 2:
         return a.new_full((), float("nan"))
@@ -44,7 +51,14 @@ def _full_hsic(a, b):
     return _hsic(a.reshape(-1, n, d), b.reshape(-1, n, d))
 
 
+def _check_radial_width(width):
+    if width < 2 or width % 2:
+        raise ValueError("radial requires a positive even feature dimension")
+
+
 def radial_objective(a, b):
+    a, b = _flat_branches(a, b)
+    _check_radial_width(a.shape[-1])
     if len(a) < 2:
         return a.new_full((), float("nan"))
     a = a - a.mean(dim=0)
@@ -89,6 +103,7 @@ class _OriginalISAScore(torch.autograd.Function):
     @staticmethod
     def forward(ctx, p, x, scatter, identity, kind):
         ctx.valid = False
+        ctx.projector_shape = p.shape
         if len(x) < 2:
             return p.new_full((), float("nan"))
         complement = identity - p
@@ -122,7 +137,7 @@ class _OriginalISAScore(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         if not ctx.valid:
-            return (None,) * 5
+            return grad_output.new_full(ctx.projector_shape, float("nan")), None, None, None, None
         p, complement, x, scatter, chol, *intermediates = ctx.saved_tensors
         inverse = torch.cholesky_inverse(chol)
         if ctx.kind == "hsic":
@@ -161,6 +176,10 @@ class _ISAObjective(NamedTuple):
 
     def prepare(self, h: Tensor) -> _PreparedISA:
         """Prepare the analytic score of a projector for fixed observations."""
+        if h.ndim != 2:
+            raise ValueError("prepare requires a 2D observation matrix")
+        if self.kind == "radial":
+            _check_radial_width(h.shape[-1])
         x = _center(h.detach()) if len(h) else h.detach()
         gram = x.mT @ x
         scatter = gram / max(1, len(x) - 1)

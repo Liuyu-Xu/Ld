@@ -268,7 +268,7 @@ class _ObliqueModule(nn.Module):
         if len(self.theta) == 1:
             return cur, u_next.unsqueeze(0)
         tp = raw_next[1] - u_next @ (u_next.mT @ raw_next[1])
-        t_next = tp * (self.max_tilt / tp.norm().clamp_min(self.max_tilt))
+        t_next = _clip_tilt(tp, self.max_tilt)
         if not bool(t_next.isfinite().all().item()):
             return torch.full_like(cur, float("nan")), None
         return cur, torch.stack((u_next, t_next))

@@ -3,30 +3,34 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 
 import torch
 from torch import Tensor
 
+from ._geometry import _clip_tilt
 
-def _responses(x: Tensor, covariance: Tensor, identity: Tensor) -> Tensor | None:
+
+def _whitened_responses(
+    x: Tensor, covariance: Tensor, identity: Tensor,
+) -> tuple[Tensor, Tensor, Tensor] | None:
     values, vectors = torch.linalg.eigh(covariance)
-    eps = torch.finfo(x.dtype).eps
-    if not bool(values[0] > 4 * eps * values[-1]):
+    if not bool(values[0] > 4 * torch.finfo(x.dtype).eps * values[-1]):
         return None
 
     whitening = (vectors * values.rsqrt()) @ vectors.mT
+    unwhitening = (vectors * values.sqrt()) @ vectors.mT
+    z = x @ whitening
     i, j = torch.triu_indices(4, 4, offset=1, device=x.device)
     rays = torch.cat((identity, (identity[i] + identity[j]) * math.sqrt(0.5)))
-    arguments = (x @ whitening) @ rays.mT
-    phases = torch.exp(1j * arguments)
-    phi = phases.mean(dim=0)
-    first = (phases.mT @ x.to(phases.dtype)) / len(x)
-    products = (x[:, :, None] * x[:, None, :]).flatten(1)
-    second = (phases.mT @ products.to(phases.dtype)).reshape(-1, 4, 4) / len(x)
+    phases = torch.exp(1j * (z @ rays.mT))
+    phi = phases.mean(dim=0)[:, None, None]
+    first = (phases.mT @ z.to(phases.dtype)) / len(z)
+    products = (z[:, :, None] * z[:, None, :]).flatten(1)
+    second = (phases.mT @ products.to(phases.dtype)).reshape(-1, 4, 4) / len(z)
     # The log characteristic Hessian is complex symmetric, not Hermitian.
-    phi = phi[:, None, None]
     curvature = (second / phi - (first[:, :, None] * first[:, None, :]) / phi.square()).real
-    return 0.5 * (curvature + curvature.mT) - covariance
+    return 0.5 * (curvature + curvature.mT), whitening, unwhitening
 
 
 def _solve_direction(responses: Tensor, off_diagonal: Tensor, i: Tensor, j: Tensor) -> Tensor | None:
@@ -65,8 +69,7 @@ def _closed_bisector(row: Tensor, identity: Tensor, max_tilt: float) -> tuple[Te
     if max_tilt == 0:
         return u @ u.mT, u
 
-    coupling = n.mT @ ((row - row.mT) * 0.5) @ u
-    coupling = coupling * (max_tilt / coupling.norm().clamp_min(max_tilt))
+    coupling = _clip_tilt(n.mT @ ((row - row.mT) * 0.5) @ u, max_tilt)
     energy = coupling.square().sum()
     determinant = coupling[0, 0] * coupling[1, 1] - coupling[0, 1] * coupling[1, 0]
     root_det = (1 + energy + determinant.square()).sqrt()
@@ -85,15 +88,10 @@ def _closed_bisector(row: Tensor, identity: Tensor, max_tilt: float) -> tuple[Te
     return projector, row_span
 
 
-def _metric_candidate(
-    responses: Tensor, covariance: Tensor, identity: Tensor, max_tilt: float
+def _symmetric_candidate(
+    responses: Tensor, whitening: Tensor, unwhitening: Tensor, identity: Tensor, max_tilt: float,
 ) -> tuple[Tensor, Tensor] | None:
-    lower = torch.linalg.cholesky(covariance)
-    whiten = torch.linalg.solve_triangular(lower, identity, upper=False)
-    whitened = whiten @ responses @ whiten.mT
-    if not bool(whitened.isfinite().all()):
-        return None
-    direction = _symmetric_direction(whitened, identity)
+    direction = _symmetric_direction(responses, identity)
     if direction is None:
         return None
     values, axes = torch.linalg.eigh(direction)
@@ -101,56 +99,63 @@ def _metric_candidate(
     if not bool(values[2] - values[1] > tol):
         return None
     upper = axes[:, 2:]
-    row_span = lower @ upper
-    projector = (whiten.mT @ upper) @ row_span.mT
-    tilt = float((projector - projector.mT).norm()) / math.sqrt(2)
-    if tilt + 1e-12 < max_tilt:
-        return projector, row_span
-
-    direction = 2 * projector.mT - identity
-    scale_squared = (direction * direction.mT).sum() / 4
-    if not bool(scale_squared.isfinite() & (scale_squared > 0)):
-        return None
-    row = direction.mT / scale_squared.sqrt()
-    return _closed_bisector(row, identity, max_tilt)
+    projector = (whitening @ upper) @ (unwhitening @ upper).mT
+    return _closed_bisector(2 * projector - identity, identity, max_tilt)
 
 
 @torch.no_grad()
-def fit_candidate(
+def fit_candidates(
     centered: Tensor, gram: Tensor, identity: Tensor, max_tilt: float
-) -> tuple[Tensor, Tensor] | None:
-    """Construct an ordered projector and a spanning pair for its row space."""
+) -> Iterator[tuple[Tensor, Tensor]]:
+    """Yield a symmetric proposal, then the original unconstrained proposal on demand."""
     if centered.ndim != 2 or centered.shape[1] != 4 or len(centered) < 2:
-        return None
+        return
     if not bool(centered.isfinite().all()) or not bool(gram.isfinite().all()):
-        return None
+        return
     try:
-        covariance = gram / len(centered)
-        responses = _responses(centered, covariance, identity)
-        if responses is None or not bool(responses.isfinite().all()):
-            return None
-        direction = _common_direction(responses)
+        spectral = _whitened_responses(centered, gram / len(centered), identity)
+        if spectral is None:
+            return
+        responses, whitening, unwhitening = spectral
+        if not bool(responses.isfinite().all()):
+            return
+        candidate = _symmetric_candidate(responses, whitening, unwhitening, identity, max_tilt)
+        if _valid(candidate, max_tilt):
+            yield candidate
+
+        # Pull the centered curvatures back for the original unconstrained system.
+        raw = unwhitening @ (responses - identity) @ unwhitening
+        if not bool(raw.isfinite().all()):
+            return
+        direction = _common_direction((raw + raw.mT) * 0.5)
         if direction is None:
-            return None
+            return
         scale_squared = (direction * direction.mT).sum() / 4
-        if not bool(scale_squared.isfinite()):
-            return None
-        if bool(scale_squared > 0):
+        if bool(scale_squared.isfinite() & (scale_squared > 0)):
             row = direction.mT / scale_squared.sqrt()
             candidate = _closed_bisector(row, identity, max_tilt)
-        else:
-            candidate = _metric_candidate(responses, covariance, identity, max_tilt)
+            if _valid(candidate, max_tilt):
+                yield candidate
     except torch.linalg.LinAlgError:
-        return None
+        return
+
+
+def _valid(candidate: tuple[Tensor, Tensor] | None, max_tilt: float) -> bool:
     if candidate is None:
-        return None
+        return False
     projector, row_span = candidate
-    tol = 1e-12
-    valid = (
+    tol = max(1e-12, 16 * torch.finfo(projector.dtype).eps)
+    return bool(
         projector.isfinite().all()
         & row_span.isfinite().all()
         & ((projector @ projector - projector).norm() < tol)
         & ((projector.trace() - 2).abs() < tol)
         & ((projector - projector.mT).norm() <= math.sqrt(2) * (max_tilt + tol))
     )
-    return candidate if bool(valid) else None
+
+
+def fit_candidate(
+    centered: Tensor, gram: Tensor, identity: Tensor, max_tilt: float,
+) -> tuple[Tensor, Tensor] | None:
+    """Return the first feasible whole-input proposal and a basis of its row space."""
+    return next(fit_candidates(centered, gram, identity, max_tilt), None)

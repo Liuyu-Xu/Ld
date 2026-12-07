@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import math
-from typing import Any, Callable
+from typing import Callable
 
 import torch
 from torch import Tensor, nn
@@ -134,149 +133,137 @@ def _validate_feasible_state(
             raise ValueError("last_step violates tangent-space constraints at U")
 
 
-class _ObliqueModule(nn.Module):
-    """Shared differentiable bounded oblique split and scale-invariant impulse proposer."""
+def _init_oblique_state(basis: Tensor, max_tilt: float) -> tuple[Tensor, float]:
+    """Validate the basis and initialize its bounded oblique coordinates."""
+    if not torch.is_tensor(basis) or basis.ndim != 2 or not 0 < basis.shape[1] < basis.shape[0]:
+        raise ValueError("basis must have shape (d, r) with 0 < r < d")
+    if not basis.is_floating_point() or not bool(basis.isfinite().all().item()):
+        raise ValueError("basis must be finite and real floating point")
+    if not math.isfinite(max_tilt) or max_tilt < 0:
+        raise ValueError("max_tilt must be finite and nonnegative")
+    d, r = basis.shape
+    u0, r_fac = _qr_pos(basis.detach())
+    sv = torch.linalg.svdvals(r_fac)
+    tol = sv[0] * max(d, r) * torch.finfo(basis.dtype).eps
+    if int((sv > tol).sum().item()) != r:
+        raise ValueError("basis must have full numerical column rank")
+    cap = float(max_tilt)
+    state = u0.unsqueeze(0) if cap == 0.0 else torch.stack((u0, torch.zeros_like(u0)))
+    return state, cap
 
-    def __init__(self, basis: Tensor, max_tilt: float = 0.0) -> None:
-        super().__init__()
-        if not torch.is_tensor(basis) or basis.ndim != 2 or not 0 < basis.shape[1] < basis.shape[0]:
-            raise ValueError("basis must have shape (d, r) with 0 < r < d")
-        if not basis.is_floating_point() or not bool(basis.isfinite().all().item()):
-            raise ValueError("basis must be finite and real floating point")
-        if not math.isfinite(max_tilt) or max_tilt < 0:
-            raise ValueError("max_tilt must be finite and nonnegative")
-        d, r = basis.shape
-        u0, r_fac = _qr_pos(basis.detach())
-        sv = torch.linalg.svdvals(r_fac)
-        tol = sv[0] * max(d, r) * torch.finfo(basis.dtype).eps
-        if int((sv > tol).sum().item()) != r:
-            raise ValueError("basis must have full numerical column rank")
-        self.max_tilt = float(max_tilt)
-        state = u0.unsqueeze(0) if self.max_tilt == 0.0 else torch.stack((u0, torch.zeros_like(u0)))
-        self.theta = nn.Parameter(state)
-        self.register_buffer("last_step", torch.zeros_like(state))
 
-    def _on_weights_loaded(self) -> None:
-        pass
+def _load_oblique_state_dict(
+    module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+) -> bool:
+    """Load a complete feasible state and report whether weights were applied."""
+    expected = (prefix + "theta", prefix + "last_step")
+    missing_local = [k for k in expected if k not in state_dict]
+    unexpected_local = [k for k in state_dict if k.startswith(prefix) and k not in expected]
+    effective_strict = getattr(module, "_strict_load", True) and bool(strict)
+    if effective_strict and (missing_local or unexpected_local):
+        missing_keys.extend(missing_local)
+        unexpected_keys.extend(unexpected_local)
+        return False
+    if unexpected_local:
+        unexpected_keys.extend(unexpected_local)
+    if missing_local:
+        missing_keys.extend(missing_local)
+    if len(missing_local) == len(expected):
+        return False
+    if missing_local:
+        raise ValueError("theta and last_step must be loaded together")
+    th = state_dict[prefix + "theta"]
+    ls = state_dict[prefix + "last_step"]
+    _validate_feasible_state(
+        th,
+        ls,
+        expected_shape=module.theta.shape,
+        expected_dtype=module.theta.dtype,
+        max_tilt=module.max_tilt,
+    )
+    assign = local_metadata.get("assign_to_params_buffers", False)
+    if assign and th.device != ls.device:
+        raise ValueError("assigned checkpoint tensors must be on the same device")
+    device = th.device if assign else module.theta.device
+    # Stage both sources before writing. A state_dict may contain views of
+    # this module's live parameters and buffers.
+    next_theta = th.detach().to(device=device, copy=True)
+    next_step = ls.detach().to(device=device, copy=True)
+    if assign:
+        module.theta = nn.Parameter(next_theta, requires_grad=module.theta.requires_grad)
+        module.register_buffer("last_step", next_step)
+    else:
+        with torch.no_grad():
+            module.theta.copy_(next_theta)
+            module.last_step.copy_(next_step)
+    return True
 
-    def load_state_dict(
-        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
-    ):
-        prev = getattr(self, "_strict_load", True)
-        self._strict_load = bool(strict)
-        try:
-            return super().load_state_dict(state_dict, strict=strict, assign=assign)
-        finally:
-            self._strict_load = prev
 
-    def _load_from_state_dict(
-        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-    ) -> None:
-        expected = (prefix + "theta", prefix + "last_step")
-        missing_local = [k for k in expected if k not in state_dict]
-        unexpected_local = [k for k in state_dict if k.startswith(prefix) and k not in expected]
-        effective_strict = getattr(self, "_strict_load", True) and bool(strict)
-        if effective_strict and (missing_local or unexpected_local):
-            missing_keys.extend(missing_local)
-            unexpected_keys.extend(unexpected_local)
-            return
-        if unexpected_local:
-            unexpected_keys.extend(unexpected_local)
-        if missing_local:
-            missing_keys.extend(missing_local)
-        if len(missing_local) == len(expected):
-            return
-        if missing_local:
-            raise ValueError("theta and last_step must be loaded together")
-        th = state_dict[prefix + "theta"]
-        ls = state_dict[prefix + "last_step"]
-        _validate_feasible_state(
-            th,
-            ls,
-            expected_shape=self.theta.shape,
-            expected_dtype=self.theta.dtype,
-            max_tilt=self.max_tilt,
-        )
-        assign = local_metadata.get("assign_to_params_buffers", False)
-        if assign and th.device != ls.device:
-            raise ValueError("assigned checkpoint tensors must be on the same device")
-        device = th.device if assign else self.theta.device
-        # Stage both sources before writing. A state_dict may contain views of
-        # this module's live parameters and buffers.
-        next_theta = th.detach().to(device=device, copy=True)
-        next_step = ls.detach().to(device=device, copy=True)
-        if assign:
-            self.theta = nn.Parameter(next_theta, requires_grad=self.theta.requires_grad)
-            self.register_buffer("last_step", next_step)
-        else:
-            with torch.no_grad():
-                self.theta.copy_(next_theta)
-                self.last_step.copy_(next_step)
-        self._on_weights_loaded()
+def _propose_step(
+    theta: Tensor,
+    last_step: Tensor,
+    max_tilt: float,
+    loss_fn: Callable[[Tensor], Tensor],
+    lr: float,
+) -> tuple[Tensor, Tensor | None]:
+    """Build one local impulse update without mutating the stored state."""
+    theta_req = theta.detach().requires_grad_(True)
+    with torch.enable_grad():
+        val = loss_fn(theta_req)
+    if not torch.is_tensor(val) or val.ndim != 0 or not val.is_floating_point():
+        raise ValueError("objective must return a real scalar tensor")
+    cur = val.detach()
+    if not bool(cur.isfinite().item()):
+        return cur, None
+    (raw_g,) = torch.autograd.grad(val, (theta_req,))
+    if not bool(raw_g.isfinite().all().item()):
+        return torch.full_like(cur, float("nan")), None
 
-    def forward(self, h: Tensor) -> tuple[Tensor, Tensor]:
-        """Differentiable bounded oblique split (A, B) with A + B = H on feasible theta."""
-        return _split(h, self.theta)
+    u = theta[0]
+    gram = u.mT @ raw_g[0]
+    gu = raw_g[0] - u @ ((gram + gram.mT) * 0.5)
+    if len(theta) == 1:
+        g = gu.unsqueeze(0)
+    else:
+        t = theta[1]
+        gu = gu - t @ (raw_g[1].mT @ u)
+        gt = raw_g[1] - u @ (u.mT @ raw_g[1])
+        g = torch.stack((gu, gt))
 
-    def _propose(
-        self, loss_fn: Callable[[Tensor], Tensor], lr: float
-    ) -> tuple[Tensor, Tensor | None]:
-        theta_req = self.theta.detach().requires_grad_(True)
-        with torch.enable_grad():
-            val = loss_fn(theta_req)
-        if not torch.is_tensor(val) or val.ndim != 0 or not val.is_floating_point():
-            raise ValueError("objective must return a real scalar tensor")
-        cur = val.detach()
-        if not bool(cur.isfinite().item()):
-            return cur, None
-        (raw_g,) = torch.autograd.grad(val, (theta_req,))
-        if not bool(raw_g.isfinite().all().item()):
-            return torch.full_like(cur, float("nan")), None
+    v = (-lr) * g
+    if not bool(v.isfinite().all().item()):
+        return torch.full_like(cur, float("nan")), None
+    v64 = v.to(dtype=torch.float64)
+    p = last_step
+    p64 = p.to(dtype=torch.float64)
+    v_norm = float(torch.linalg.vector_norm(v64).item())
+    p_norm = float(torch.linalg.vector_norm(p64).item())
+    if not (math.isfinite(v_norm) and math.isfinite(p_norm)):
+        return torch.full_like(cur, float("nan")), None
+    denom = v_norm * p_norm
+    cos_t = max(-1.0, min(1.0, float((v64 * p64).sum().item()) / denom)) if denom > 0.0 else 0.0
+    scale_v = 1.0 + 0.5 * min(0.0, cos_t)
+    s_t = (max(0.0, cos_t) * min(1.0, (scale_v * v_norm) / p_norm)) if p_norm > 0.0 else 0.0
 
-        u = self.theta[0]
-        gram = u.mT @ raw_g[0]
-        gu = raw_g[0] - u @ ((gram + gram.mT) * 0.5)
-        if len(self.theta) == 1:
-            g = gu.unsqueeze(0)
-        else:
-            t = self.theta[1]
-            gu = gu - t @ (raw_g[1].mT @ u)
-            gt = raw_g[1] - u @ (u.mT @ raw_g[1])
-            g = torch.stack((gu, gt))
+    raw_next = theta + scale_v * v + s_t * p
+    if not bool(raw_next.isfinite().all().item()):
+        return torch.full_like(cur, float("nan")), None
+    u_next, _ = _qr_pos(raw_next[0])
+    if not bool(u_next.isfinite().all().item()):
+        return torch.full_like(cur, float("nan")), None
+    if len(theta) == 1:
+        return cur, u_next.unsqueeze(0)
+    tp = raw_next[1] - u_next @ (u_next.mT @ raw_next[1])
+    t_next = _clip_tilt(tp, max_tilt)
+    if not bool(t_next.isfinite().all().item()):
+        return torch.full_like(cur, float("nan")), None
+    return cur, torch.stack((u_next, t_next))
 
-        v = (-lr) * g
-        if not bool(v.isfinite().all().item()):
-            return torch.full_like(cur, float("nan")), None
-        v64 = v.to(dtype=torch.float64)
-        p = self.last_step
-        p64 = p.to(dtype=torch.float64)
-        v_norm = float(torch.linalg.vector_norm(v64).item())
-        p_norm = float(torch.linalg.vector_norm(p64).item())
-        if not (math.isfinite(v_norm) and math.isfinite(p_norm)):
-            return torch.full_like(cur, float("nan")), None
-        denom = v_norm * p_norm
-        cos_t = max(-1.0, min(1.0, float((v64 * p64).sum().item()) / denom)) if denom > 0.0 else 0.0
-        scale_v = 1.0 + 0.5 * min(0.0, cos_t)
-        s_t = (max(0.0, cos_t) * min(1.0, (scale_v * v_norm) / p_norm)) if p_norm > 0.0 else 0.0
 
-        raw_next = self.theta + scale_v * v + s_t * p
-        if not bool(raw_next.isfinite().all().item()):
-            return torch.full_like(cur, float("nan")), None
-        u_next, _ = _qr_pos(raw_next[0])
-        if not bool(u_next.isfinite().all().item()):
-            return torch.full_like(cur, float("nan")), None
-        if len(self.theta) == 1:
-            return cur, u_next.unsqueeze(0)
-        tp = raw_next[1] - u_next @ (u_next.mT @ raw_next[1])
-        t_next = _clip_tilt(tp, self.max_tilt)
-        if not bool(t_next.isfinite().all().item()):
-            return torch.full_like(cur, float("nan")), None
-        return cur, torch.stack((u_next, t_next))
-
-    @torch.no_grad()
-    def _commit(self, cand: Tensor, *, zero_vel: bool = False) -> None:
-        if zero_vel:
-            self.last_step.zero_()
-        else:
-            self.last_step.copy_(_project_tangent(cand[0], cand - self.theta))
-        self.theta.copy_(cand)
+@torch.no_grad()
+def _commit_step(theta: Tensor, last_step: Tensor, cand: Tensor, *, zero_vel: bool = False) -> None:
+    if zero_vel:
+        last_step.zero_()
+    else:
+        last_step.copy_(_project_tangent(cand[0], cand - theta))
+    theta.copy_(cand)

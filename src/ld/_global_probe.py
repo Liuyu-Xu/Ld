@@ -152,10 +152,3 @@ def _valid(candidate: tuple[Tensor, Tensor] | None, max_tilt: float) -> bool:
         & ((projector.trace() - 2).abs() < tol)
         & ((projector - projector.mT).norm() <= math.sqrt(2) * (max_tilt + tol))
     )
-
-
-def fit_candidate(
-    centered: Tensor, gram: Tensor, identity: Tensor, max_tilt: float,
-) -> tuple[Tensor, Tensor] | None:
-    """Return the first feasible whole-input proposal and a basis of its row space."""
-    return next(fit_candidates(centered, gram, identity, max_tilt), None)

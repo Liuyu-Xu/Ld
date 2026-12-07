@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Mapping
+from typing import Any, Callable
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
-from ._geometry import _ObliqueModule, _center, _clip_tilt, _qr_pos, _split, _validated_step_size
+from ._geometry import (
+    _center,
+    _clip_tilt,
+    _commit_step,
+    _init_oblique_state,
+    _load_oblique_state_dict,
+    _propose_step,
+    _qr_pos,
+    _split,
+    _validated_step_size,
+)
 from ._global_probe import fit_candidates
 from ._isa_objectives import _PreparedISA, hsic, radial
 
@@ -33,21 +44,40 @@ def _projector(theta: Tensor) -> Tensor:
     return (u if len(theta) == 1 else u + theta[1]) @ u.mT
 
 
-class Ld(_ObliqueModule):
+class Ld(nn.Module):
     """Bounded decomposition with scheduled exchanges and one correction after a miss."""
 
-    _terminal_probe = True
-
     def __init__(self, basis: Tensor, max_tilt: float = 0.0) -> None:
-        super().__init__(basis, max_tilt)
-        self._reset_probe_clock()
-
-    def _reset_probe_clock(self) -> None:
+        super().__init__()
+        state, self.max_tilt = _init_oblique_state(basis, max_tilt)
+        self.theta = nn.Parameter(state)
+        self.register_buffer("last_step", torch.zeros_like(state))
         self._probe_delay = DEFAULT_PROBE_INTERVAL
-        self._probe_wait = self._probe_delay - 1
+        self._probe_wait = DEFAULT_PROBE_INTERVAL - 1
 
-    def _on_weights_loaded(self) -> None:
-        self._reset_probe_clock()
+    def forward(self, h: Tensor) -> tuple[Tensor, Tensor]:
+        """Return the differentiable bounded split (A, B) with A + B = H."""
+        return _split(h, self.theta)
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
+        previous = getattr(self, "_strict_load", None)
+        self._strict_load = bool(strict)
+        try:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        finally:
+            if previous is None:
+                del self._strict_load
+            else:
+                self._strict_load = previous
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        if _load_oblique_state_dict(
+            self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        ):
+            self._probe_delay = DEFAULT_PROBE_INTERVAL
+            self._probe_wait = DEFAULT_PROBE_INTERVAL - 1
 
     @torch.no_grad()
     def fit_(
@@ -87,7 +117,7 @@ class Ld(_ObliqueModule):
             def loss_fn(theta: Tensor) -> Tensor:
                 return objective(*_split(h, theta))
 
-        check_displacement = prepared is not None and probe and self._terminal_probe
+        check_displacement = prepared is not None and probe
         small_steps = 0
         for step in range(1, _FIT_STEPS + 1):
             before = self.theta.clone() if check_displacement and step >= _FIT_STOP_FIRST_STEP else None
@@ -99,63 +129,66 @@ class Ld(_ObliqueModule):
                 small_steps = small_steps + 1 if small else 0
                 if small_steps == 2:
                     break
-        if four_columns and probe and self._terminal_probe:
+        if four_columns and probe:
             return _finish_fit(self, h, objective, prepared)
         return objective(*_split(h, self.theta)).detach()
 
-    @torch.no_grad()
-    def _refine_rejected_swap(self, loss_fn, u, a, b, step_size):
-        if u.shape == (2, 1) and self.max_tilt == 0:
+
+@torch.no_grad()
+def _refine_rejected_swap(loss_fn, u, a, b, step_size, max_tilt):
+    if u.shape == (2, 1) and max_tilt == 0:
+        return None
+
+    w = _exchange_basis(u, a, b)
+    seed = w.unsqueeze(0) if max_tilt == 0 else torch.stack((w, torch.zeros_like(w)))
+    seed.requires_grad_()
+    with torch.enable_grad():
+        seed_loss = loss_fn(seed)
+    if not seed_loss.requires_grad or not bool(seed_loss.isfinite()):
+        return None
+    (raw,) = torch.autograd.grad(seed_loss, seed, allow_unused=True)
+    if raw is None or not bool(raw.isfinite().all()):
+        return None
+
+    g_w = step_size * raw[0]
+    p = u.mT @ a
+
+    def axis_components(matrix):
+        outgoing = matrix.mT @ a
+        incoming = matrix @ p
+        return outgoing - p * (p @ outgoing), incoming - u @ (u.mT @ incoming) - b * (b @ incoming)
+
+    if max_tilt == 0:
+        out, inc = axis_components(g_w)
+        if not (bool(out.any()) or bool(inc.any())):
             return None
+        return _retract_exchange(u, a + u @ out, b - inc, None, max_tilt)
 
-        w = _exchange_basis(u, a, b)
-        seed = w.unsqueeze(0) if self.max_tilt == 0 else torch.stack((w, torch.zeros_like(w)))
-        seed.requires_grad_()
-        with torch.enable_grad():
-            seed_loss = loss_fn(seed)
-        if not seed_loss.requires_grad or not bool(seed_loss.isfinite()):
-            return None
-        (raw,) = torch.autograd.grad(seed_loss, seed, allow_unused=True)
-        if raw is None or not bool(raw.isfinite().all()):
-            return None
-
-        g_w = step_size * raw[0]
-        p = u.mT @ a
-
-        def axis_components(matrix):
-            outgoing = matrix.mT @ a
-            incoming = matrix @ p
-            return outgoing - p * (p @ outgoing), incoming - u @ (u.mT @ incoming) - b * (b @ incoming)
-
-        if self.max_tilt == 0:
-            out, inc = axis_components(g_w)
-            if not (bool(out.any()) or bool(inc.any())):
-                return None
-            return _retract_exchange(u, a + u @ out, b - inc, None, self.max_tilt)
-
-        g_t = step_size * raw[1]
-        g_t = g_t - w @ (w.mT @ g_t)
-        old_out, old_in = axis_components(g_w)
-        old_x = torch.outer(a, old_out) + torch.outer(old_in, p)
-        out, inc = axis_components(g_w - g_t)
-        x = torch.outer(a, out) + torch.outer(inc, p)
-        radius = torch.stack((old_x, old_x + g_t)).norm(dtype=torch.float64)
-        norm = torch.stack((x, g_t)).norm(dtype=torch.float64)
-        if not bool(radius.isfinite() & norm.isfinite() & (radius > 0) & (norm > 0)):
-            return None
-        scale = radius / norm
-        next_tilt = _rotate_exchange(b, a, scale * (x - g_t))
-        return _retract_exchange(u, a + scale * (u @ out), b - scale * inc, next_tilt, self.max_tilt)
+    g_t = step_size * raw[1]
+    g_t = g_t - w @ (w.mT @ g_t)
+    old_out, old_in = axis_components(g_w)
+    old_x = torch.outer(a, old_out) + torch.outer(old_in, p)
+    out, inc = axis_components(g_w - g_t)
+    x = torch.outer(a, out) + torch.outer(inc, p)
+    radius = torch.stack((old_x, old_x + g_t)).norm(dtype=torch.float64)
+    norm = torch.stack((x, g_t)).norm(dtype=torch.float64)
+    if not bool(radius.isfinite() & norm.isfinite() & (radius > 0) & (norm > 0)):
+        return None
+    scale = radius / norm
+    next_tilt = _rotate_exchange(b, a, scale * (x - g_t))
+    return _retract_exchange(u, a + scale * (u @ out), b - scale * inc, next_tilt, max_tilt)
 
 
 def _step_with_loss(
-    model: Ld,
+    model,
     loss_fn: Callable[[Tensor], Tensor],
     step_size: float,
     probe: bool,
     generator: torch.Generator | None,
+    *,
+    refine: bool = True,
 ) -> Tensor:
-    cur, cand_loc = model._propose(loss_fn, step_size)
+    cur, cand_loc = _propose_step(model.theta, model.last_step, model.max_tilt, loss_fn, step_size)
     if cand_loc is None:
         return cur
 
@@ -176,7 +209,6 @@ def _step_with_loss(
         d, r = u_loc.shape
         count = 1 if (d == 2 and r == 1) else DEFAULT_PROBE_CANDIDATES
         eps = torch.finfo(u_loc.dtype).eps
-        refine = model._refine_rejected_swap
         rejected, rejected_v = None, None
         for _ in range(count):
             xi = torch.randn(d, dtype=u_loc.dtype, device=u_loc.device, generator=generator)
@@ -198,10 +230,10 @@ def _step_with_loss(
                 continue
             if tv < best_v:
                 best, best_v, won = c_th, tv, True
-            elif refine is not None and not won and (rejected_v is None or tv < rejected_v):
+            elif refine and not won and (rejected_v is None or tv < rejected_v):
                 rejected, rejected_v = (a, b), tv
-        if refine is not None and not won and rejected is not None:
-            joint = refine(loss_fn, u_loc, *rejected, step_size)
+        if refine and not won and rejected is not None:
+            joint = _refine_rejected_swap(loss_fn, u_loc, *rejected, step_size, model.max_tilt)
             if joint is not None:
                 tv = loss_fn(joint).detach()
                 if bool(tv.isfinite().item()) and tv < base_val:
@@ -213,7 +245,7 @@ def _step_with_loss(
         )
         model._probe_wait = model._probe_delay - 1
 
-    model._commit(best, zero_vel=won)
+    _commit_step(model.theta, model.last_step, best, zero_vel=won)
     return cur
 
 
@@ -250,7 +282,7 @@ def _finish_fit(
             continue
         loss = objective(*_split(h, candidate)).detach()
         if bool(loss.isfinite() & (~incumbent_loss.isfinite() | (loss < incumbent_loss))):
-            model._commit(candidate, zero_vel=True)
+            _commit_step(model.theta, model.last_step, candidate, zero_vel=True)
             return loss
     return incumbent_loss
 
@@ -273,10 +305,3 @@ def _retract_exchange(u, a, b, tilt, cap):
             return None
         candidate = torch.stack((q, _clip_tilt(t, cap)))
     return candidate if bool(candidate.isfinite().all()) else None
-
-
-class _OriginalLd(Ld):
-    """Historical control for the rank-one probe without refinements."""
-
-    _refine_rejected_swap = None
-    _terminal_probe = False

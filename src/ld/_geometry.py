@@ -1,4 +1,4 @@
-"""Shared bounded oblique parameterization, compensated tangent impulse, and checkpoint validation."""
+"""Shared bounded oblique parameterization and compensated tangent impulse."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import math
 from typing import Callable
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
+
+
+_FIT_STEPS = 80
 
 
 def _validated_step_size(step_size: float, probe: bool) -> float:
@@ -35,6 +38,15 @@ def _split(h: Tensor, theta: Tensor) -> tuple[Tensor, Tensor]:
     return a, h - a
 
 
+def _projector(theta: Tensor) -> Tensor:
+    u = theta[0]
+    return (u if len(theta) == 1 else u + theta[1]) @ u.mT
+
+
+def _exchange_basis(u: Tensor, a: Tensor, b: Tensor) -> Tensor:
+    return u + torch.outer(b - a, u.mT @ a)
+
+
 def _clip_tilt(t: Tensor, cap: float) -> Tensor:
     length = float(torch.linalg.vector_norm(t, dtype=torch.float64))
     return t * (cap / length) if length > cap else t
@@ -46,91 +58,6 @@ def _project_tangent(u: Tensor, raw: Tensor) -> Tensor:
     if len(raw) == 1:
         return gu.unsqueeze(0)
     return torch.stack((gu, raw[1] - u @ (u.mT @ raw[1])))
-
-
-def _validate_feasible_state(
-    theta: Tensor,
-    last_step: Tensor,
-    *,
-    expected_shape: torch.Size,
-    expected_dtype: torch.dtype,
-    max_tilt: float,
-) -> None:
-    if not torch.is_tensor(theta) or not torch.is_tensor(last_step):
-        raise ValueError("theta and last_step must be tensors")
-    if theta.dtype != expected_dtype or last_step.dtype != expected_dtype:
-        raise ValueError("checkpoint tensor dtype must match module dtype; cast explicitly before loading")
-    if theta.shape != expected_shape or last_step.shape != expected_shape:
-        raise ValueError("checkpoint tensor shapes must match module parameter layout")
-    if not bool(theta.isfinite().all().item()) or not bool(last_step.isfinite().all().item()):
-        raise ValueError("checkpoint tensors must be finite")
-    if last_step.device != theta.device:
-        last_step = last_step.to(device=theta.device)
-    if not bool(torch.linalg.vector_norm(last_step).isfinite().item()):
-        raise ValueError("last_step norm overflows module dtype")
-
-    _, d, r = expected_shape
-    eps = torch.finfo(expected_dtype).eps
-    tau_max = 1e-9 if eps < 1e-8 else 1e-4
-    # Tall native-precision QR can accumulate more error than a rank-only bound.
-    tau = min(tau_max, max(64.0 * math.sqrt(r), 8.0 * math.sqrt(d)) * eps)
-
-    u = theta[0]
-    u_amax = float(u.abs().amax().item())
-    if not 0.0 < u_amax <= 2.0:
-        raise ValueError("theta[0] violates orthonormal entry bounds")
-    u64 = u.to(dtype=torch.float64)
-    eye = torch.eye(r, dtype=torch.float64, device=u.device)
-    gu = u64.mT @ u64
-    orth_err = float(torch.linalg.matrix_norm(gu - eye, ord="fro").item())
-    if not (math.isfinite(orth_err) and orth_err <= tau):
-        raise ValueError("theta[0] violates U^T U = I_r")
-
-    if expected_shape[0] == 2:
-        t = theta[1]
-        t_amax = float(t.abs().amax().item())
-        if t_amax > max_tilt + 1.0:
-            raise ValueError("theta[1] exceeds max_tilt")
-        t64 = t.to(dtype=torch.float64)
-        ut = u64.mT @ t64
-        ut_err = float(torch.linalg.matrix_norm(ut, ord="fro").item())
-        t_norm = float(torch.linalg.matrix_norm(t64, ord="fro").item())
-        scale = max(1.0, max_tilt)
-        if not (math.isfinite(ut_err) and ut_err <= tau * scale):
-            raise ValueError("theta[1] violates U^T T = 0")
-        if not (math.isfinite(t_norm) and t_norm <= max_tilt + tau * scale):
-            raise ValueError("theta[1] exceeds max_tilt")
-        v64 = u64 + t64
-        m64 = (gu - eye) + ut
-    else:
-        v64 = u64
-        m64 = gu - eye
-
-    # Exact O(d r^2) Frobenius check of P^2 - P = (U + T)(U^T U + U^T T - I_r) U^T
-    gv = v64.mT @ v64
-    idem_sq = float(((m64.mT @ gv @ m64) * gu).sum().item())
-    if not math.isfinite(idem_sq):
-        raise ValueError("projector idempotence residual is non-finite")
-    idem_err = math.sqrt(max(0.0, idem_sq))
-    if not (math.isfinite(idem_err) and idem_err <= tau * (1.0 + max_tilt)):
-        raise ValueError("checkpoint projector violates idempotence P^2 = P")
-
-    ls_amax = float(last_step.abs().amax().item())
-    if ls_amax > 0.0:
-        # A near-zero stored displacement can have roundoff-dominated relative error.
-        # Bound its absolute residual while keeping the relative test for larger steps.
-        step_floor = math.sqrt(eps)
-        step_scale = max(ls_amax, step_floor)
-        ls_hat = last_step.to(dtype=torch.float64) / step_scale
-        ls_hat_norm = float(torch.linalg.vector_norm(ls_hat).item())
-        res_hat = ls_hat - _project_tangent(u64, ls_hat)
-        res_hat_norm = float(torch.linalg.vector_norm(res_hat).item())
-        if not (
-            math.isfinite(ls_hat_norm)
-            and math.isfinite(res_hat_norm)
-            and res_hat_norm <= tau * max(ls_hat_norm, step_floor / step_scale)
-        ):
-            raise ValueError("last_step violates tangent-space constraints at U")
 
 
 def _init_oblique_state(basis: Tensor, max_tilt: float) -> tuple[Tensor, float]:
@@ -150,53 +77,6 @@ def _init_oblique_state(basis: Tensor, max_tilt: float) -> tuple[Tensor, float]:
     cap = float(max_tilt)
     state = u0.unsqueeze(0) if cap == 0.0 else torch.stack((u0, torch.zeros_like(u0)))
     return state, cap
-
-
-def _load_oblique_state_dict(
-    module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-) -> bool:
-    """Load a complete feasible state and report whether weights were applied."""
-    expected = (prefix + "theta", prefix + "last_step")
-    missing_local = [k for k in expected if k not in state_dict]
-    unexpected_local = [k for k in state_dict if k.startswith(prefix) and k not in expected]
-    effective_strict = getattr(module, "_strict_load", True) and bool(strict)
-    if effective_strict and (missing_local or unexpected_local):
-        missing_keys.extend(missing_local)
-        unexpected_keys.extend(unexpected_local)
-        return False
-    if unexpected_local:
-        unexpected_keys.extend(unexpected_local)
-    if missing_local:
-        missing_keys.extend(missing_local)
-    if len(missing_local) == len(expected):
-        return False
-    if missing_local:
-        raise ValueError("theta and last_step must be loaded together")
-    th = state_dict[prefix + "theta"]
-    ls = state_dict[prefix + "last_step"]
-    _validate_feasible_state(
-        th,
-        ls,
-        expected_shape=module.theta.shape,
-        expected_dtype=module.theta.dtype,
-        max_tilt=module.max_tilt,
-    )
-    assign = local_metadata.get("assign_to_params_buffers", False)
-    if assign and th.device != ls.device:
-        raise ValueError("assigned checkpoint tensors must be on the same device")
-    device = th.device if assign else module.theta.device
-    # Stage both sources before writing. A state_dict may contain views of
-    # this module's live parameters and buffers.
-    next_theta = th.detach().to(device=device, copy=True)
-    next_step = ls.detach().to(device=device, copy=True)
-    if assign:
-        module.theta = nn.Parameter(next_theta, requires_grad=module.theta.requires_grad)
-        module.register_buffer("last_step", next_step)
-    else:
-        with torch.no_grad():
-            module.theta.copy_(next_theta)
-            module.last_step.copy_(next_step)
-    return True
 
 
 def _propose_step(
@@ -220,15 +100,9 @@ def _propose_step(
         return torch.full_like(cur, float("nan")), None
 
     u = theta[0]
-    gram = u.mT @ raw_g[0]
-    gu = raw_g[0] - u @ ((gram + gram.mT) * 0.5)
-    if len(theta) == 1:
-        g = gu.unsqueeze(0)
-    else:
-        t = theta[1]
-        gu = gu - t @ (raw_g[1].mT @ u)
-        gt = raw_g[1] - u @ (u.mT @ raw_g[1])
-        g = torch.stack((gu, gt))
+    g = _project_tangent(u, raw_g)
+    if len(theta) > 1:
+        g[0].sub_(theta[1] @ (raw_g[1].mT @ u))
 
     v = (-lr) * g
     if not bool(v.isfinite().all().item()):

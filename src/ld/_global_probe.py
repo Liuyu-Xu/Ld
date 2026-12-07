@@ -46,19 +46,6 @@ def _solve_direction(responses: Tensor, off_diagonal: Tensor, i: Tensor, j: Tens
     return (right[-1, :, None, None] * basis).sum(dim=0)
 
 
-def _common_direction(responses: Tensor) -> Tensor | None:
-    eye = torch.eye(16, dtype=responses.dtype, device=responses.device).reshape(16, 4, 4)
-    off_diagonal = eye[torch.arange(16, device=responses.device) % 5 != 0]
-    i, j = torch.triu_indices(4, 4, offset=1, device=responses.device)
-    return _solve_direction(responses, off_diagonal, i, j)
-
-
-def _symmetric_direction(responses: Tensor, identity: Tensor) -> Tensor | None:
-    i, j = torch.triu_indices(4, 4, offset=1, device=identity.device)
-    upper = identity[i, :, None] * identity[j, None, :]
-    return _solve_direction(responses, (upper + upper.mT) / math.sqrt(2), i, j)
-
-
 def _closed_bisector(row: Tensor, identity: Tensor, max_tilt: float) -> tuple[Tensor, Tensor] | None:
     """Decode a normalized row direction while preserving its bisector."""
     values, axes = torch.linalg.eigh((row + row.mT) * 0.5)
@@ -91,7 +78,9 @@ def _closed_bisector(row: Tensor, identity: Tensor, max_tilt: float) -> tuple[Te
 def _symmetric_candidate(
     responses: Tensor, whitening: Tensor, unwhitening: Tensor, identity: Tensor, max_tilt: float,
 ) -> tuple[Tensor, Tensor] | None:
-    direction = _symmetric_direction(responses, identity)
+    i, j = torch.triu_indices(4, 4, offset=1, device=identity.device)
+    upper_basis = identity[i, :, None] * identity[j, None, :]
+    direction = _solve_direction(responses, (upper_basis + upper_basis.mT) / math.sqrt(2), i, j)
     if direction is None:
         return None
     values, axes = torch.linalg.eigh(direction)
@@ -127,7 +116,10 @@ def fit_candidates(
         raw = unwhitening @ (responses - identity) @ unwhitening
         if not bool(raw.isfinite().all()):
             return
-        direction = _common_direction((raw + raw.mT) * 0.5)
+        eye = torch.eye(16, dtype=raw.dtype, device=raw.device).reshape(16, 4, 4)
+        off_diagonal = eye[torch.arange(16, device=raw.device) % 5 != 0]
+        i, j = torch.triu_indices(4, 4, offset=1, device=raw.device)
+        direction = _solve_direction((raw + raw.mT) * 0.5, off_diagonal, i, j)
         if direction is None:
             return
         scale_squared = (direction * direction.mT).sum() / 4

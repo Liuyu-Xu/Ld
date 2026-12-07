@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Callable
+from typing import Callable
 
 import torch
 from torch import Tensor, nn
 
 from ._geometry import (
+    _FIT_STEPS,
     _center,
     _clip_tilt,
     _commit_step,
+    _exchange_basis,
     _init_oblique_state,
-    _load_oblique_state_dict,
+    _projector,
     _propose_step,
     _qr_pos,
     _split,
@@ -25,23 +26,8 @@ from ._isa_objectives import _PreparedISA, hsic, radial
 DEFAULT_PROBE_INTERVAL = 8
 DEFAULT_PROBE_CANDIDATES = 8
 MAX_PROBE_DELAY_FACTOR = 8
-_FIT_STEPS = 80
 _FIT_STOP_FIRST_STEP = 12
 _FIT_STOP_DISPLACEMENT = 2e-4
-
-
-def _exchange_basis(u: Tensor, a: Tensor, b: Tensor) -> Tensor:
-    return u + torch.outer(b - a, u.mT @ a)
-
-
-def _rotate_exchange(a: Tensor, b: Tensor, z: Tensor) -> Tensor:
-    """Apply the quarter turn a -> b, b -> -a without forming its matrix."""
-    return z + torch.outer(b - a, a @ z) - torch.outer(a + b, b @ z)
-
-
-def _projector(theta: Tensor) -> Tensor:
-    u = theta[0]
-    return (u if len(theta) == 1 else u + theta[1]) @ u.mT
 
 
 class Ld(nn.Module):
@@ -58,26 +44,6 @@ class Ld(nn.Module):
     def forward(self, h: Tensor) -> tuple[Tensor, Tensor]:
         """Return the differentiable bounded split (A, B) with A + B = H."""
         return _split(h, self.theta)
-
-    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
-        previous = getattr(self, "_strict_load", None)
-        self._strict_load = bool(strict)
-        try:
-            return super().load_state_dict(state_dict, strict=strict, assign=assign)
-        finally:
-            if previous is None:
-                del self._strict_load
-            else:
-                self._strict_load = previous
-
-    def _load_from_state_dict(
-        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-    ) -> None:
-        if _load_oblique_state_dict(
-            self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-        ):
-            self._probe_delay = DEFAULT_PROBE_INTERVAL
-            self._probe_wait = DEFAULT_PROBE_INTERVAL - 1
 
     @torch.no_grad()
     def fit_(
@@ -285,6 +251,11 @@ def _finish_fit(
             _commit_step(model.theta, model.last_step, candidate, zero_vel=True)
             return loss
     return incumbent_loss
+
+
+def _rotate_exchange(a: Tensor, b: Tensor, z: Tensor) -> Tensor:
+    """Apply the quarter turn a -> b, b -> -a without forming its matrix."""
+    return z + torch.outer(b - a, a @ z) - torch.outer(a + b, b @ z)
 
 
 def _retract_exchange(u, a, b, tilt, cap):

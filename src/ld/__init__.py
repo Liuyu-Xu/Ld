@@ -1,7 +1,8 @@
-"""Bounded oblique decomposition with Ld and stiffness-relaxation LdEs."""
+"""Bounded oblique decomposition with Ld, LdE and LdEs."""
 
 from ._isa_objectives import hsic, radial
 from .decomposition import Ld
+from .lde import LdE
 from .ldes import LdEs
 
-__all__ = ["Ld", "LdEs", "hsic", "radial"]
+__all__ = ["Ld", "LdE", "LdEs", "hsic", "radial"]

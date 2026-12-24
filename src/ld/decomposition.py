@@ -1,11 +1,6 @@
 """Bounded oblique decomposition with scheduled zero-tilt rank-one orthogonal exchanges."""
 
-from __future__ import annotations
-
-from typing import Callable
-
 import torch
-from torch import Tensor, nn
 
 from ._geometry import (
     _FIT_STEPS,
@@ -21,7 +16,8 @@ from ._geometry import (
     _validated_step_size,
 )
 from ._global_probe import fit_candidates
-from ._isa_objectives import _PreparedISA, hsic, radial
+from ._isa_objectives import hsic, radial
+
 
 DEFAULT_PROBE_INTERVAL = 8
 DEFAULT_PROBE_CANDIDATES = 8
@@ -30,31 +26,31 @@ _FIT_STOP_FIRST_STEP = 12
 _FIT_STOP_DISPLACEMENT = 2e-4
 
 
-class Ld(nn.Module):
+class Ld(torch.nn.Module):
     """Bounded decomposition with scheduled exchanges and one correction after a miss."""
 
-    def __init__(self, basis: Tensor, max_tilt: float = 0.0) -> None:
+    def __init__(self, basis: torch.Tensor, max_tilt: float = 0.0) -> None:
         super().__init__()
         state, self.max_tilt = _init_oblique_state(basis, max_tilt)
-        self.theta = nn.Parameter(state)
+        self.theta = torch.nn.Parameter(state)
         self.register_buffer("last_step", torch.zeros_like(state))
         self._probe_delay = DEFAULT_PROBE_INTERVAL
         self._probe_wait = DEFAULT_PROBE_INTERVAL - 1
 
-    def forward(self, h: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the differentiable bounded split (A, B) with A + B = H."""
         return _split(h, self.theta)
 
     @torch.no_grad()
     def fit_(
         self,
-        h: Tensor,
-        objective: Callable[[Tensor, Tensor], Tensor],
+        h: torch.Tensor,
+        objective,
         step_size: float,
         *,
         probe: bool = True,
         generator: torch.Generator | None = None,
-    ) -> Tensor:
+    ) -> torch.Tensor:
         """Fit in place for up to 80 updates and return the detached endpoint loss.
 
         CPU float64 four-column rank-two fits can cache analytic HSIC or radial loss.
@@ -77,10 +73,10 @@ class Ld(nn.Module):
         ):
             prepared = objective.prepare(h)
 
-            def loss_fn(theta: Tensor) -> Tensor:
+            def loss_fn(theta):
                 return prepared(_projector(theta))
         else:
-            def loss_fn(theta: Tensor) -> Tensor:
+            def loss_fn(theta):
                 return objective(*_split(h, theta))
 
         check_displacement = prepared is not None and probe
@@ -145,15 +141,7 @@ def _refine_rejected_swap(loss_fn, u, a, b, step_size, max_tilt):
     return _retract_exchange(u, a + scale * (u @ out), b - scale * inc, next_tilt, max_tilt)
 
 
-def _step_with_loss(
-    model,
-    loss_fn: Callable[[Tensor], Tensor],
-    step_size: float,
-    probe: bool,
-    generator: torch.Generator | None,
-    *,
-    refine: bool = True,
-) -> Tensor:
+def _step_with_loss(model, loss_fn, step_size: float, probe: bool, generator, *, refine: bool = True):
     cur, cand_loc = _propose_step(model.theta, model.last_step, model.max_tilt, loss_fn, step_size)
     if cand_loc is None:
         return cur
@@ -215,12 +203,7 @@ def _step_with_loss(
     return cur
 
 
-def _finish_fit(
-    model: Ld,
-    h: Tensor,
-    objective: Callable[[Tensor, Tensor], Tensor],
-    prepared: _PreparedISA | None,
-) -> Tensor:
+def _finish_fit(model, h, objective, prepared):
     incumbent_loss = objective(*_split(h, model.theta)).detach()
     if prepared is None:
         centered = _center(h.to(device="cpu", dtype=torch.float64))
@@ -253,7 +236,7 @@ def _finish_fit(
     return incumbent_loss
 
 
-def _rotate_exchange(a: Tensor, b: Tensor, z: Tensor) -> Tensor:
+def _rotate_exchange(a, b, z):
     """Apply the quarter turn a -> b, b -> -a without forming its matrix."""
     return z + torch.outer(b - a, a @ z) - torch.outer(a + b, b @ z)
 

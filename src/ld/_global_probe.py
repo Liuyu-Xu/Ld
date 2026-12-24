@@ -1,19 +1,11 @@
 """Whole-input terminal proposals for two-by-two decomposition."""
 
-from __future__ import annotations
-
-import math
-from collections.abc import Iterator
-
 import torch
-from torch import Tensor
 
 from ._geometry import _clip_tilt
 
 
-def _whitened_responses(
-    x: Tensor, covariance: Tensor, identity: Tensor,
-) -> tuple[Tensor, Tensor, Tensor] | None:
+def _whitened_responses(x, covariance, identity):
     values, vectors = torch.linalg.eigh(covariance)
     if not bool(values[0] > 4 * torch.finfo(x.dtype).eps * values[-1]):
         return None
@@ -22,7 +14,7 @@ def _whitened_responses(
     unwhitening = (vectors * values.sqrt()) @ vectors.mT
     z = x @ whitening
     i, j = torch.triu_indices(4, 4, offset=1, device=x.device)
-    rays = torch.cat((identity, (identity[i] + identity[j]) * math.sqrt(0.5)))
+    rays = torch.cat((identity, (identity[i] + identity[j]) * 0.5**0.5))
     phases = torch.exp(1j * (z @ rays.mT))
     phi = phases.mean(dim=0)[:, None, None]
     first = (phases.mT @ z.to(phases.dtype)) / len(z)
@@ -33,7 +25,7 @@ def _whitened_responses(
     return 0.5 * (curvature + curvature.mT), whitening, unwhitening
 
 
-def _solve_direction(responses: Tensor, off_diagonal: Tensor, i: Tensor, j: Tensor) -> Tensor | None:
+def _solve_direction(responses, off_diagonal, i, j):
     """Solve for the trace-zero matrix that makes every product symmetric."""
     diagonal = responses.new_tensor(((1, -1, 0, 0), (1, 1, -2, 0), (1, 1, 1, -3)))
     basis = torch.cat((off_diagonal, torch.diag_embed(diagonal / diagonal.norm(dim=1, keepdim=True))))
@@ -46,7 +38,7 @@ def _solve_direction(responses: Tensor, off_diagonal: Tensor, i: Tensor, j: Tens
     return (right[-1, :, None, None] * basis).sum(dim=0)
 
 
-def _closed_bisector(row: Tensor, identity: Tensor, max_tilt: float) -> tuple[Tensor, Tensor] | None:
+def _closed_bisector(row, identity, max_tilt):
     """Decode a normalized row direction while preserving its bisector."""
     values, axes = torch.linalg.eigh((row + row.mT) * 0.5)
     tol = torch.finfo(values.dtype).eps * len(values) * values.abs().max()
@@ -75,12 +67,10 @@ def _closed_bisector(row: Tensor, identity: Tensor, max_tilt: float) -> tuple[Te
     return projector, row_span
 
 
-def _symmetric_candidate(
-    responses: Tensor, whitening: Tensor, unwhitening: Tensor, identity: Tensor, max_tilt: float,
-) -> tuple[Tensor, Tensor] | None:
+def _symmetric_candidate(responses, whitening, unwhitening, identity, max_tilt):
     i, j = torch.triu_indices(4, 4, offset=1, device=identity.device)
     upper_basis = identity[i, :, None] * identity[j, None, :]
-    direction = _solve_direction(responses, (upper_basis + upper_basis.mT) / math.sqrt(2), i, j)
+    direction = _solve_direction(responses, (upper_basis + upper_basis.mT) / 2**0.5, i, j)
     if direction is None:
         return None
     values, axes = torch.linalg.eigh(direction)
@@ -93,9 +83,7 @@ def _symmetric_candidate(
 
 
 @torch.no_grad()
-def fit_candidates(
-    centered: Tensor, gram: Tensor, identity: Tensor, max_tilt: float
-) -> Iterator[tuple[Tensor, Tensor]]:
+def fit_candidates(centered, gram, identity, max_tilt):
     """Yield a symmetric proposal, then the original unconstrained proposal on demand."""
     if centered.ndim != 2 or centered.shape[1] != 4 or len(centered) < 2:
         return
@@ -132,7 +120,7 @@ def fit_candidates(
         return
 
 
-def _valid(candidate: tuple[Tensor, Tensor] | None, max_tilt: float) -> bool:
+def _valid(candidate, max_tilt) -> bool:
     if candidate is None:
         return False
     projector, row_span = candidate
@@ -142,5 +130,5 @@ def _valid(candidate: tuple[Tensor, Tensor] | None, max_tilt: float) -> bool:
         & row_span.isfinite().all()
         & ((projector @ projector - projector).norm() < tol)
         & ((projector.trace() - 2).abs() < tol)
-        & ((projector - projector.mT).norm() <= math.sqrt(2) * (max_tilt + tol))
+        & ((projector - projector.mT).norm() <= 2**0.5 * (max_tilt + tol))
     )

@@ -1,19 +1,61 @@
 # Ld / LdEs / LdE
 
-三个 PyTorch 有界斜投影组件沿输入的最后一维分解信号。**Ld** 用原损失优化分解，通过秩一换组和投影位移修正应对错误分组。**LdEs** 在原始观测上交替估计 BB 步长，并在斜度主轴附近尝试零斜度的秩一换组。**LdE** 从观测的特征函数曲率提取候选分组，选定一个起点做一次 BB 精修。调用方提供要最小化的标量目标，决定两路分量如何分解。
+三个 PyTorch 组件均沿最后一维将观测线性分解为两路。**LdE** 仅从观测估计投影。**Ld** 和 **LdEs** 由调用方指定标量目标和步长，分别使用秩一换组与投影位移修正、刚度松弛与零斜度换组。
 
-组件源码可独立运行。下文汇总已核验的本地实验，原始数据、逐试次结果和原生基线材料单独保管。
+| 组件 | 构造方式 | 状态更新方式 | 返回值 | `state_dict` |
+|---|---|---|---|---|
+| [LdE](src/ld/lde.py) | `LdE(dim, rank, max_tilt=0.0, *, device=None, dtype=None)` | `train()` 下执行 `model(H)` 更新缓冲区；`eval()` 下冻结 | `(A, B)` | `theta`（buffer） |
+| [Ld](src/ld/decomposition.py) | `Ld(basis, max_tilt=0.0)` | `model.fit_(H, objective, step_size, *, probe=True, generator=None)` | 末态标量损失 | `theta`、`last_step` |
+| [LdEs](src/ld/ldes.py) | `LdEs(basis, max_tilt=0.0)` | 同 Ld | 末态标量损失 | `theta`、`last_step` |
 
-## 共享分解与更新
+三个类直接继承 `nn.Module`。调用 `model(H)` 得到与原输入同形状的两路互补分量，对输入 `H` 支持自动微分。**LdE** 采用类似 `BatchNorm` 的纯 `__init__` / `forward` 接口，仅将投影状态 `theta` 注册为 `buffer`（无 `fit_` 与可训练 `Parameter`），可直接嵌入神经网络而不被外部优化器破坏投影流形。旧调用和旧权重的处理见[迁移说明](docs/lde.md)。
 
-对 $H\in\mathbb R^{n\times d}$，将满列秩初始基底做薄 QR 得到 $U\in\mathbb R^{d\times r}$，令斜度 $T=0$、历史位移 $m=0$。斜度上限 $c$ 对应 `max_tilt`。
+```python
+import torch
+from ld import Ld, LdE, LdEs, hsic
+
+g = torch.Generator().manual_seed(17)
+H = torch.randn(256, 4, dtype=torch.float64, generator=g).pow(3)
+basis = torch.eye(4, dtype=H.dtype)[:, :2]
+
+# LdE：train() 态前向即根据当前输入估计并缓存投影，eval() 态冻结复用
+model = LdE(4, 2, max_tilt=0.3, dtype=H.dtype)
+a, b = model(H)                  # 默认 train() 模式：估计投影并更新 buffer theta
+torch.testing.assert_close(a + b, H)
+model.eval()
+a_eval, b_eval = model(H[:8])    # eval() 模式：冻结 theta，支持任意小批或单样本
+torch.testing.assert_close(a_eval + b_eval, H[:8])
+
+for solver in (Ld, LdEs):
+    model = solver(basis, max_tilt=0.3)
+    loss = model.fit_(H, hsic, 16.0, generator=torch.Generator().manual_seed(23))
+    assert torch.isfinite(loss)
+    a, b = model(H)
+    torch.testing.assert_close(a + b, H)
+```
+
+## 共享分解几何
+
+对 $H\in\mathbb R^{n\times d}$，将满列秩初始基底做薄 QR 得到 $U\in\mathbb R^{d\times r}$，令斜度 $T=0$。斜度上限 $c$ 对应 `max_tilt`。
 
 $$
 U^\top U=I,\quad U^\top T=0,\quad \|T\|_F\le c,
-\qquad P=(U+T)U^\top,\quad A=HP,\quad B=H-A,\quad J_H(U,T)=L(A,B).
+\qquad P=(U+T)U^\top,\quad A=HP,\quad B=H-A.
 $$
 
 因 $U^\top(U+T)=I$，有 $P^2=P$ 且 $\operatorname{rank}P=r$。$c=0$ 时省去 $T$，退化为正交投影。
+
+## LdE · 单次体积模态与单位响应
+
+1. 合并输入的前导维，在 `float64` 下中心化、对称白化。对加权中心矩构造三阶和四阶响应。在对称零迹空间求最大体积模态，按已知秩确定初始两块。
+2. 每块用同一指数权重确定中心，从一个单位投影张量求半正定刚度与耦合力。两块在同一个正定方程中求校正量，用矩阵指数更新。沿同一条轨迹固定更新三次。
+3. 将分组映回观测空间，执行对称斜度限制。校验成功后原子写入缓冲区 `theta`，并用该投影返回原观测的两路分解 `(A, B)`。
+
+`LdE` 仅暴露 `__init__` 与 `forward`，不依赖外部损失、步长、随机探针、第二模态择优或 BB 精修。`train()` 模式下每次前向均从当前输入重新求解并更新 `theta`（要求实浮点输入且样本数大于维数）；`eval()` 模式下冻结 `theta`，可对任意批量大小（含单样本）直接前向。奇异协方差、无法分辨的模态或不可靠的更新会报错并保持原有 `theta` 不变。高维小样本和低信息块仍可能导致错组。详见[公式、限制和权重转换](docs/lde.md)。
+
+## Ld 与 LdEs 的共同更新
+
+设标量目标为 $J_H(U,T)=L(A,B)$，初始历史位移为 $m=0$。
 
 **梯度补偿。** 记原始梯度为 $G_U,G_T$。基底变化后，斜度须重新投到新基底的正交补。对回缩求一阶变化得到 $dT=(I-UU^\top)\Delta_T-U\Delta_U^\top T$。将它代入损失微分，便得到斜度对基底更新的补偿项。
 
@@ -61,7 +103,7 @@ $$
 
 ### 完整拟合
 
-`model.fit_(H, objective, step_size, *, probe=True, generator=None)` 是三个组件的更新入口。它在固定输入上原地拟合，返回已提交分解在原输入上的末态训练损失。Ld 最多运行 80 个主循环更新，LdEs 和 LdE 的预算见各自小节。
+`model.fit_(H, objective, step_size, *, probe=True, generator=None)` 是 Ld 和 LdEs 的更新入口。它在固定输入上原地拟合，返回已提交分解在原输入上的末态训练损失。Ld 最多运行 80 个主循环更新，LdEs 的预算见各自小节。
 
 Ld 在 `(n, 4)`、秩二的 CPU `float64` 完整拟合中可为内置 `hsic` 和 `radial` 缓存输入统计量、计算解析梯度。以 `probe=True` 运行四列秩二拟合时，末态探针也适用于单精度和自定义目标。即使局部更新因非有限损失提前停止，末态探针仍可尝试恢复。
 
@@ -79,138 +121,38 @@ Ld 在 `(n, 4)`、秩二的 CPU `float64` 完整拟合中可为内置 `hsic` 和
 
 `Ld` 与 `LdEs` 在 `probe=False` 时共用至多 80 步的局部更新，包括适用时的 4D 解析缓存。
 
-## LdE · 数据曲率与单次 BB 精修
+`Ld` 加载权重时保留当前探针时钟。确定性续训需要另存并恢复时钟和随机生成器状态。普通局部步最多调用目标一次前向和一次反向。Ld 到期交换一般最多 12 次前向与 2 次反向，末态评分至多 3 次前向。LdEs 在平衡 4D 内置目标上的完整预算至多 96 次前向与 80 次反向。
 
-1. 将输入的前导维合并为样本轴，在 `float64` 下中心化并对称白化。用白化样本的方向计算复特征函数的一、二阶矩，构造无除法曲率矩阵。
-2. 在对称零迹矩阵空间中求交换子能量最低的两个谱模态。每个模态取最高的 $r$ 维特征子空间，秩不相等时再取最低的 $r$ 维。映回原坐标并对称裁剪斜度，得到两个或四个候选。
-3. 将当前状态与候选按调用方的目标统一评分。仅对最佳有限起点做一次至多 25 步的 BB 精修。末态原损失有限且严格优于入口时才更新参数和历史位移，有限末态也可接管非有限初态。
+## 统一 PyTorch 对比
 
-`probe=False` 跳过谱初始化，直接从当前状态做同一轮 BB 精修。样本数不超过特征数、协方差数值秩不足或特征数超过 12 时也走这条路径。`generator` 用于兼容已有调用，LdE 不消耗随机数。自定义目标和 `forward` 始终接收原始形状的输入或分量。
+两组固定的四维 2+2 开发基准为 ITE-2geom 和球对称 ISA。按目标能量分别归一化每路留出误差，在两种分组匹配中取平均 NMSE 较小的一项。ITE、球对称干净和球对称含噪的达标线依次为 0.1、0.001 和 0.05，均用严格小于判定。无效输出计为失败。有效的超限值进入误差统计。
 
-## 接口与权重
+单线程 CPU、`float64`，预热后逐例轮换顺序并反序复测。各取两次独立拟合的中位数再汇总，包含模型初始化、拟合和选解，排除输入准备、读写及留出评分。主对比有 121 个计时输入。重放四个条件各 150 例，每个条件预先选定前 30 例计时。MISA-GP 按原协议只在主对比运行，十起点合计为一次拟合。
 
-三个组件均直接继承 `nn.Module`，各自只定义 `__init__`、`forward` 和 `fit_`，签名一致。
+| 方法 | 主对比失败 | 平均 NMSE | 中位 NMSE | 中位耗时 ms | 重放失败 | 平均 NMSE | 中位 NMSE | 中位耗时 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Ld | 0/121 | 0.009669 | 0.007688 | 222.08 | 1/600 | 0.010309 | 0.006703 | 219.18 |
+| LdEs | 0/121 | 0.008629 | 0.007244 | 162.51 | 0/600 | 0.007669 | 0.006251 | 162.13 |
+| **LdE** | 0/121 | 0.004574 | 0.003007 | 14.50 | 1/600 | 0.005107 | 0.002659 | 15.48 |
+| RP1–RADICAL | 1/121 | 0.022236 | 0.011977 | 62.70 | 21/600 | 0.017168 | 0.009169 | 21.20 |
+| FastICA＋原损失配对 | 0/121 | 0.015170 | 0.011977 | 67.67 | 17/600 | 0.011188 | 0.009169 | 16.06 |
+| MISA-GP 十起点 | 100/121 | 0.834724 | 0.998238 | 8,179.97 | — | — | — | — |
 
-权重使用 PyTorch 原生 `state_dict` 和 `load_state_dict`，包含 `theta` 与 `last_step`。调用方需保证权重有限且满足构造时的秩、斜度和切空间约束。`Ld` 加载权重时保留当前探针时钟。确定性续训需要另存并恢复时钟和随机生成器状态。
+迁移后，LdE 在 721/721 例上的留出 NMSE 与冻结记录完全相同。相对迁移前的 LdE，主对比和重放的平均 NMSE 分别下降 47.29% 和 32.90%。唯一超限来自重放中的球对称含噪 256 行样本，种子 9178，新版 NMSE 为 0.060590，旧版为 0.033400，达标线为 0.05。
 
-## 分解精度与完整拟合耗时
+重放中，LdE 在 ITE 干净和含噪条件下的中位 NMSE 分别为 0.001179 和 0.005458，低于 LdEs 的 0.005275 和 0.009957。球对称干净和含噪条件下，LdEs 的中位 NMSE 均略低。逐例看耗时，LdE 在全部 241 个配对输入上均快于 Ld 和 LdEs。重放中与 FastICA＋原损失配对相比，LdE 在 ITE 上快 56/60 例，在球对称上快 1/60 例。以上结论限于固定四维开发面板。
 
-两套四维开发基准为 **ITE-2geom**（256 行，HSIC）和 **球对称 ISA**（干净 4096 行、含噪 256 行，radial），均为四维 2+2 分解。每路留出误差按目标能量归一化，在两种分组匹配中取平均 NMSE 较小的一项。达标线为 ITE `0.1`、球对称干净 `0.001`、球对称含噪及高维 `0.05`，均按严格小于判定。非有限计失败，所有有效超阈结果均进入误差统计。
+三个外部基线均为 PyTorch 移植实现。历史固定输入的核心算子核验已通过，三者均未达到全量最终投影与 MATLAB 原生结果一致。原生对照的投影差允许整块互换，容差为 `1e-6`。本轮计时和排名仅适用于这些 PyTorch 实现。
 
-本地三个组件在单线程 CPU `float64`（PyTorch `2.10.0+cu128`）下按例轮换、正反序各拟合两次，单试次取中位数再汇总；计时含模型初始化、完整拟合与选解，不含读写、输入准备和留出评分。
+## 运行和复现
 
-### 与三条原生 MATLAB 基线的完整对照
-
-本组数据来自 [results/lde_six/report.md](results/lde_six/report.md)（2026-12-13）。本地三方法重新拟合 121 例同输入、600 例重放（每条件前 30 例计时，共 120 例）以及 6D/8D 各 20 个固定混合初值；外部三方法复用 2026-12-12 同输入的 MATLAB R2026a 原生投影与原生计时并在当前留出集重评分。跨语言计时仅作量级参考。
-
-#### 四维 121 例同输入与 600 例重放
-
-| 方法 | 121 例失败 | 121 例中位 NMSE | 121 例中位耗时 (F/B) | 600 例失败 | 600 例中位 NMSE | 600 例中位耗时 (F/B) |
-|---|---:|---:|---:|---:|---:|---:|
-| Ld | 0 / 121 | 0.007688 | 109.8 ms (`94/59`) | 1 / 600 | 0.006703 | 95.5 ms (`87/55.5`) |
-| LdEs | 0 / 121 | 0.007244 | 74.1 ms (`51/37`) | 0 / 600 | 0.006251 | 68.4 ms (`54/39`) |
-| **LdE** | **0 / 121** | **0.007483** | **27.9 ms (`16/11`)** | **0 / 600** | **0.006172** | **26.6 ms (`15/10`)** |
-| RP1–RADICAL（MATLAB 原生） | 0 / 121 | 0.010559 | 16.9 ms | 22 / 600 | 0.009556 | 5.64 ms |
-| FastICA＋原损失配对（MATLAB 原生） | 0 / 121 | 0.010559 | 25.1 ms | 18 / 600 | 0.009556 | 8.46 ms |
-| MISA-GP 十起点（MATLAB 原生） | 100 / 121 | 0.998232 | 48,159 ms | — | — | — |
-
-#### 六维与八维固定混合（各 20 个初值）
-
-| 方法 | 6D 失败 | 6D 中位 NMSE | 6D 中位耗时 (F/B) | 8D 失败 | 8D 中位 NMSE | 8D 中位耗时 (F/B) |
-|---|---:|---:|---:|---:|---:|---:|
-| Ld | 8 / 20 | 8.775e-5 | 220.0 ms (`123/83`) | 4 / 20 | 1.452e-4 | 196.7 ms (`123/83`) |
-| LdEs | 1 / 20 | 8.775e-5 | 143.4 ms (`132/72.5`) | 0 / 20 | 1.453e-4 | 153.1 ms (`142.5/64`) |
-| **LdE** | **0 / 20** | **8.823e-5** | **29.9 ms (`14/9`)** | **0 / 20** | **1.496e-4** | **31.6 ms (`14/8`)** |
-
-在全部 281 个配对计时输入上，LdE 均快于 Ld 和 LdEs：相对 LdEs，四维两面板、6D 和 8D 的逐例配对耗时降幅中位数分别为 **63.97%**、**61.46%**、**78.89%** 和 **78.39%**；相对 Ld 分别为 **77.49%**、**76.98%**、**86.47%** 和 **83.62%**。6D/8D 各自仅用单一固定混合，LdE 从 20 个初值出发均收敛到同一个投影。MISA-GP 的 100 次失败全部位于 ITE（100/100），球对称 21 例全部通过（0/21）。
-
-### 统一 PyTorch 单线程对比
-
-本组数据来自 [results/torch_six/report.md](results/torch_six/report.md)（2026-12-13），将三条外部基线独立移植至 PyTorch 后与本地三方法在同一 CPU `float64` 单线程环境配对计时（禁用计数插桩，两条 FastICA 路线各自独立运行完整 ICA，MISA-GP 保留 10 起点、3 段外层优化和 2 轮贪婪重排）。
-
-> **一致性与解释边界**：三条外部移植版均通过了固定输入上的核心算子核验（容差 `1e-9`），但均未通过全量端到端最终投影一致性（允许两路互换、容差 `1e-6`：FastICA 两条路线球对称 `321/321`、ITE `31/400`；MISA-GP `0/121`，但达标判定 `121/121` 一致）。下表描述的是本次 PyTorch 实现的性能，不能直接替代原生实现排名。
-
-#### 四维 121 例同输入（全部 121 例计时）
-
-| 方法 | 失败 / 总数 | 平均 NMSE | 中位 NMSE | 中位耗时 | 平均耗时 | P95 耗时 |
-|---|---:|---:|---:|---:|---:|---:|
-| Ld | 0 / 121 | 0.009669 | 0.007688 | 115.88 ms | 128.35 ms | 203.73 ms |
-| LdEs | 0 / 121 | 0.008629 | 0.007244 | 73.82 ms | 88.23 ms | 193.26 ms |
-| **LdE** | **0 / 121** | **0.008678** | **0.007483** | **29.15 ms** | **30.78 ms** | **56.41 ms** |
-| RP1–RADICAL（PyTorch 移植） | 1 / 121 | 0.022236 | 0.011977 | 25.31 ms | 76.79 ms | 399.45 ms |
-| FastICA＋原损失配对（PyTorch 移植） | 0 / 121 | 0.015170 | 0.011977 | 26.52 ms | 79.34 ms | 416.54 ms |
-| MISA-GP 移植版（PyTorch 批处理） | 100 / 121 | 0.834724 | 0.998238 | 3,463.10 ms | 3,819.17 ms | 6,679.04 ms |
-
-#### 四维 600 例重放（每条件前 30 例计时，共 120 例）
-
-| 方法 | 失败 / 总数 | 平均 NMSE | 中位 NMSE | 中位耗时 | 平均耗时 | P95 耗时 |
-|---|---:|---:|---:|---:|---:|---:|
-| Ld | 1 / 600 | 0.010309 | 0.006703 | 96.83 ms | 102.56 ms | 175.78 ms |
-| LdEs | 0 / 600 | 0.007669 | 0.006251 | 68.76 ms | 68.92 ms | 108.68 ms |
-| **LdE** | **0 / 600** | **0.007610** | **0.006172** | **26.15 ms** | **25.68 ms** | **35.28 ms** |
-| RP1–RADICAL（PyTorch 移植） | 21 / 600 | 0.017168 | 0.009169 | 8.64 ms | 53.57 ms | 421.34 ms |
-| FastICA＋原损失配对（PyTorch 移植） | 17 / 600 | 0.011188 | 0.009169 | 6.48 ms | 53.71 ms | 425.93 ms |
-
-- **对比本地组件**：`Ld`、`LdEs`、`LdE` 全部 `2,163` 个拟合结果与上一轮归档逐位一致。在全部 241 个计时输入上，LdE 均快于 Ld 和 LdEs；相对 LdEs 的配对耗时降幅中位数为 **61.82%**（121 例）和 **62.86%**（600 例），相对 Ld 为 **77.02%** 和 **77.18%**。
-- **对比 FastICA 移植路线**：LdE 在 `88/121` 和 `480/600` 例上留出 NMSE 更低，且两面板保持零失败；速度呈明显分布分化——121 例中 LdE 在 `57/121` 输入上更快，600 例重放中在 `40/120` 输入上更快（ITE `40/60`，球对称 `0/60`，球对称上 FastICA 中位耗时仅 `3.05–7.23 ms`）。
-- **实现开销说明**：PyTorch 下 FastICA 在 ITE 上的较长耗时与 `~421–426 ms` P95 长尾，受 eager PyTorch 在 300–3,000 步 Python 循环内对小张量的调度开销显著放大（同批 120 例原生 MATLAB 的 FastICA P95 为 `49.38–53.96 ms`，平均 `13.63–16.84 ms`）；不过即便对照原生 MATLAB，LdE 的 P95（`35.28 ms`、`P95 / 中位数 = 1.35`）仍保持更低的尾部波动。
-
-## 使用与复现
-
-公开接口为 `from ld import Ld, LdE, LdEs, hsic, radial`。构造时传入 `basis` 与可选 `max_tilt`，通过 `model.fit_(H, objective, step_size)` 拟合，`model(H)` 返回两路分量。表中的拟合均使用默认开启的探针。
-
-F/B 分别为目标前向与反向。普通局部步最多 `1F/1B`。Ld 到期交换一般最多 `12F/2B`，二维秩一最多 `5F/2B`，末态评分至多 `3F`。LdEs 在平衡 4D 内置目标上的完整预算至多 `96F/80B`，通过 $k\ge 3$ 的级联最多使用 $56+24k$ 次反向。**LdE** 在平衡内置目标的缓存路径上完整预算至多 `31F/25B`（一般未缓存路径上，平衡秩至多 `29F/25B`、不等秩至多 `31F/25B`；四维面板实测中位为 `15F/10B`–`16F/11B`）。
-
-组件只依赖 PyTorch。在仓库根目录设置源码路径后，可运行全部 119 项单元测试或用合成输入检查内置损失和自定义损失的完整拟合。
+组件仅依赖 PyTorch。实验和完整测试还需要本地实验文件、NumPy 与 SciPy。仓库根目录下可运行以下命令。
 
 ```powershell
 $env:PYTHONPATH = 'src;.'
-python -m unittest discover -s tests
+python -B -m unittest discover -s tests
 ```
 
-```python
-import torch
-from ld import Ld, LdE, LdEs, hsic
+本地归档单独保管。2026 年 12 月 14 日的[分组明细](results/torch_six_volume/report.md)、[交互报告](results/torch_six_volume/report.html)和[复跑步骤](results/torch_six_volume/reproduce.md)记录了本版核心数学求解器（单次体积模态与单位响应）的统一对比结果；后续仅将 `LdE` 封装为 `BatchNorm` 风格纯 `__init__`/`forward` 接口，数学计算与投影结果与归档版逐位一致。复核已有输出可运行 `python -B -m experiments.static_isa.report_torch_six`。
 
-H = torch.randn(64, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(17))
-basis = torch.eye(4, dtype=H.dtype)[:, :2]
-
-model = LdE(basis, max_tilt=0.3)
-loss = model.fit_(H, hsic, 16.0)
-assert torch.isfinite(loss)
-a, b = model(H)
-torch.testing.assert_close(a + b, H)
-
-def objective(a, b):
-    a = a - a.mean(dim=0)
-    b = b - b.mean(dim=0)
-    return ((a.mT @ b) / len(a)).square().mean()
-
-for solver in (Ld, LdE, LdEs):
-    model = solver(basis, max_tilt=0.3)
-    generator = torch.Generator().manual_seed(23)
-    loss = model.fit_(H, objective, 0.05, generator=generator)
-    assert torch.isfinite(loss)
-    a, b = model(H)
-    torch.testing.assert_close(a + b, H)
-```
-
-## 本地实验归档与复跑
-
-- **统一 PyTorch 六方法对比（2026-12-13）**：见 [results/torch_six/report.md](results/torch_six/report.md)、交互报告 [results/torch_six/report.html](results/torch_six/report.html)、复现步骤 [results/torch_six/reproduce.md](results/torch_six/reproduce.md) 及外部移植模块 [torch_fastica.py](experiments/static_isa/torch_fastica.py)、[torch_misa.py](experiments/static_isa/torch_misa.py)。
-- **Ld / LdEs / LdE 与原生基线对照（2026-12-13）**：见 [results/lde_six/report.md](results/lde_six/report.md)（含 4D、6D、8D 逐例数据与 F/B 统计）。
-- **LdEs 换组消融与原生基线复跑（2026-12-12）**：见 [results/ldes_exchange_turn/report.md](results/ldes_exchange_turn/report.md) 与 [results/ldes_exchange_turn/reproduce.md](results/ldes_exchange_turn/reproduce.md)。
-- **早期历史归档**：Ld 早停与入口迁移见 `results/ld_early_stop/`、`results/ld_fit_api/`、`results/ld_stability/`；LdEs 清理与直接继承核验见 `results/ldes_clean/`、`results/ld_direct/`；实验设计日志见 [experiment-plan.md](experiment-plan.md)，更早对照见 [archive/experiment_reports/README.md](archive/experiment_reports/README.md)。旧版 40 步对称扰动由实验目录的 `LegacyLdEs` 保留。
-
-```powershell
-# 核验统一 PyTorch 六方法归档（重新生成报告与 CSV，不重跑耗时拟合）
-$env:PYTHONPATH = 'src;.'
-python -B -m experiments.static_isa.report_torch_six
-
-# 复核历史两个公开入口（Ld / LdEs）与接口兼容记录
-python -m experiments.static_isa.verify_fit_api --output-dir results/ld_fit_api_rerun
-python -m experiments.static_isa.verify_ld_direct
-python -m experiments.static_isa.bench_ldes_clean --full --output-dir results/ldes_clean_rerun
-```
-
-从头重跑统一 PyTorch 计时拟合的完整分阶段命令见 [results/torch_six/reproduce.md](results/torch_six/reproduce.md)；复跑 `LdE` 与原生基线对照见 [results/lde_six/report.md](results/lde_six/report.md)。外部原生拟合的单独复跑需要 MATLAB 和对应参考实现。
+2026 年 12 月 13 日的[统一 PyTorch 对比](results/torch_six/report.md)与[原生基线对照](results/lde_six/report.md)使用旧版 LdE，后者含 6D 和 8D 固定混合。更早的 [LdEs 消融](results/ldes_exchange_turn/report.md)与[实验日志](experiment-plan.md)保留原口径。

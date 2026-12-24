@@ -3,7 +3,6 @@
 from typing import Callable, NamedTuple
 
 import torch
-from torch import Tensor
 
 from ._geometry import _center
 
@@ -157,24 +156,24 @@ class _OriginalISAScore(torch.autograd.Function):
 
 
 class _PreparedISA(NamedTuple):
-    centered: Tensor
-    gram: Tensor
-    scatter: Tensor
-    identity: Tensor
+    centered: torch.Tensor
+    gram: torch.Tensor
+    scatter: torch.Tensor
+    identity: torch.Tensor
     kind: str
 
-    def __call__(self, p: Tensor) -> Tensor:
+    def __call__(self, p: torch.Tensor) -> torch.Tensor:
         return _OriginalISAScore.apply(p, self.centered, self.scatter, self.identity, self.kind)
 
 
 class _ISAObjective(NamedTuple):
     kind: str
-    evaluate: Callable[[Tensor, Tensor], Tensor]
+    evaluate: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
-    def __call__(self, a: Tensor, b: Tensor) -> Tensor:
+    def __call__(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return self.evaluate(a, b)
 
-    def prepare(self, h: Tensor) -> _PreparedISA:
+    def prepare(self, h: torch.Tensor) -> _PreparedISA:
         """Prepare the analytic score of a projector for fixed observations."""
         if h.ndim != 2:
             raise ValueError("prepare requires a 2D observation matrix")

@@ -1,12 +1,6 @@
 """Bounded oblique decomposition with safeguarded BB relaxation and rank-one exchanges."""
 
-from __future__ import annotations
-
-import math
-from typing import Callable
-
 import torch
-from torch import Tensor, nn
 
 from ._geometry import (
     _FIT_STEPS,
@@ -29,29 +23,29 @@ _STEP_RADIUS = 0.6
 _MIN_GROUP_DISTANCE = 0.7
 
 
-class LdEs(nn.Module):
+class LdEs(torch.nn.Module):
     """Use BB local steps and accept exchanges on the fixed original objective."""
 
-    def __init__(self, basis: Tensor, max_tilt: float = 0.0) -> None:
+    def __init__(self, basis: torch.Tensor, max_tilt: float = 0.0) -> None:
         super().__init__()
         state, self.max_tilt = _init_oblique_state(basis, max_tilt)
-        self.theta = nn.Parameter(state)
+        self.theta = torch.nn.Parameter(state)
         self.register_buffer("last_step", torch.zeros_like(state))
 
-    def forward(self, h: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the differentiable bounded split (A, B) with A + B = H."""
         return _split(h, self.theta)
 
     @torch.no_grad()
     def fit_(
         self,
-        h: Tensor,
-        objective: Callable[[Tensor, Tensor], Tensor],
+        h: torch.Tensor,
+        objective,
         step_size: float,
         *,
         probe: bool = True,
         generator: torch.Generator | None = None,
-    ) -> Tensor:
+    ) -> torch.Tensor:
         """Fit in place and return the detached loss of the committed split.
 
         With probes enabled, relax locally, try zero-tilt exchanges and polish
@@ -128,7 +122,7 @@ class LdEs(nn.Module):
 
 def _score(loss, theta):
     value = loss(theta)
-    if not isinstance(value, Tensor) or value.ndim != 0 or not value.is_floating_point():
+    if not isinstance(value, torch.Tensor) or value.ndim != 0 or not value.is_floating_point():
         raise ValueError("objective must return a real scalar tensor")
     return value
 
@@ -156,7 +150,7 @@ def _effective_grad(theta, raw, cap):
 
 def _bb_step(s, y, step, base, previous):
     s_norm, y_norm = float(s.norm()), float(y.norm())
-    if s_norm == 0 or y_norm == 0 or not math.isfinite(s_norm + y_norm):
+    if s_norm == 0 or y_norm == 0 or not s_norm + y_norm < float("inf"):
         return previous
     cosine = float(((s / s_norm) * (y / y_norm)).sum())
     if cosine <= 1e-12:
@@ -198,7 +192,7 @@ def _relax(theta, impulse, loss, step_size, cap, steps, *, incumbent=None):
         (raw,) = torch.autograd.grad(value, (at,))
         g = _effective_grad(theta, raw, cap)
         magnitude = float(g.norm())
-        if not math.isfinite(magnitude):
+        if not magnitude < float("inf"):
             break
         if magnitude == 0 or (step >= 6 and step_size * magnitude < 5e-4):
             stopped = True
@@ -245,7 +239,7 @@ def _projector_distance(p, q, complement_equivalent):
     return distance
 
 
-def _excite(theta: Tensor, a: Tensor, b: Tensor) -> Tensor:
+def _excite(theta: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     u, _ = _qr_pos(_exchange_basis(theta[0], a, b))
     return u.unsqueeze(0) if len(theta) == 1 else torch.stack((u, torch.zeros_like(u)))
 
@@ -262,8 +256,8 @@ def _select_excitations(theta, loss, prepared, generator, complement_equivalent)
     for frame in (aligned_u, aligned_n):
         left, right = frame[:, :-1:2], frame[:, 1::2]
         rotated = frame.clone()
-        rotated[:, :-1:2] = (left + right) * math.sqrt(0.5)
-        rotated[:, 1::2] = (right - left) * math.sqrt(0.5)
+        rotated[:, :-1:2] = (left + right) * 0.5**0.5
+        rotated[:, 1::2] = (right - left) * 0.5**0.5
         rotated_frames.append(rotated)
 
         width = frame.size(1)

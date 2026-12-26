@@ -50,16 +50,16 @@ for solver in (Ld, LdEs):
 对 $H\in\mathbb R^{n\times d}$，将满列秩初始基底做正对角薄 QR 得到 $U\in\mathbb R^{d\times r}$，令斜度 $T=0$。斜度上限 $c$ 对应 `max_tilt`。
 
 $$
-U^\top U=I,\quad U^\top T=0,\quad \|T\|_F\le c,
-\qquad P=(U+T)U^\top,\quad A=HP,\quad B=H-A.
+U^\top U = I,\quad U^\top T = 0,\quad \Vert T \Vert_F \le c,
+\qquad P = (U + T)U^\top,\quad A = HP,\quad B = H - A.
 $$
 
-因 $U^\top(U+T)=I$，有 $P^2=P$ 且 $\operatorname{rank}P=r$，两路投影的谱范数均不超过 $\sqrt{1+c^2}$。$c=0$ 时省去 $T$，退化为正交投影。
+因 $U^\top(U+T)=I$，有 $P^2=P$ 且 $\mathrm{rank}(P)=r$，两路投影的谱范数均不超过 $\sqrt{1+c^2}$。$c=0$ 时省去 $T$，退化为正交投影。
 
 ## LdE · 单次体积模态与单位响应
 
 1. **全局体积模态。** 合并样本维并在 `float64` 下中心化、对称白化。对指数加权中心矩构造三阶和四阶累积量切片，在对称零迹空间求最大广义 Rayleigh 体积模态，按已知秩确定初始两块。
-2. **三次局部耦合平衡。** 每块用同一指数权重确定中心，将单位范数投影张量（$\|f(v)\|<1$）等距压缩并以解析雅可比求半正定刚度 $K\succeq 0$ 与跨块耦合力 $F$。两块在同一个正定方程中联立求斜向校正量 $(X, Y)$，用矩阵指数 $\exp\begin{psmallmatrix}0 & X \\ Y^\top & 0\end{psmallmatrix}$ 沿同一轨迹固定更新三次。
+2. **三次局部耦合平衡。** 每块用同一指数权重确定中心，将单位范数投影张量（$\Vert f(v) \Vert < 1$）等距压缩并以解析雅可比求半正定刚度 $K \succeq 0$ 与跨块耦合力 $F$。两块在同一个正定方程中联立求斜向校正量 $(X, Y)$，用矩阵指数 $`\exp\left(\begin{smallmatrix} 0 & X \\ Y^\top & 0 \end{smallmatrix}\right)`$ 沿同一轨迹固定更新三次。
 3. **有界回映与原子提交。** 将分组映回观测空间，用无主机同步的纯张量运算执行互补对称对合斜度限制，提取 $(U, T)$ 并校验全有限后原子写入缓冲区 `theta`，返回原观测的两路分解 `(A, B)`。
 
 `LdE` 仅暴露 `__init__` 与 `forward`，不依赖外部损失、步长、随机探针、第二模态择优或 BB 精修，并在 `state_dict` 之外按设备懒缓存静态 `float64` 零迹基与组合表。设置 `groups > 1` 可通过 PyTorch 原生批处理线性代数一次性并行求解 `(groups, ..., dim)` 形式的 `groups` 组独立混合。奇异协方差、无法分辨的模态或不可靠的更新会报错并保持原有 `theta` 不变。高维小样本和低信息块仍可能导致错组。详见[公式、限制和权重转换](docs/lde.md)。
@@ -71,19 +71,19 @@ $$
 **梯度补偿。** 记原始梯度为 $G_U,G_T$。基底变化后，斜度须重新投到新基底的正交补。对回缩求一阶变化得到 $dT=(I-UU^\top)\Delta_T-U\Delta_U^\top T$。将它代入损失微分，便得到斜度对基底更新的补偿项。
 
 $$
-g_U=G_U-U\operatorname{sym}(U^\top G_U)-T G_T^\top U,
-\qquad g_T=(I-UU^\top)G_T,
-\qquad \operatorname{sym}(M)=\tfrac12(M+M^\top).
+g_U = G_U - U\mathrm{sym}(U^\top G_U) - T G_T^\top U,
+\qquad g_T = (I - UU^\top)G_T,
+\qquad \mathrm{sym}(M) = \frac{1}{2}(M + M^\top).
 $$
 
 **冲量与回缩。** 将梯度缩放成位移 $v=-\eta g$，用它与历史位移 $m$ 的余弦 $q$ 决定是否加回历史冲量。历史位移反向时缩小本步，同向时才加回一段受限位移。零范数时余弦及历史贡献取零。
 
 $$
-\alpha=1+\tfrac12\min(0,q),\quad
-\beta=\max(0,q)\min\left(1,\frac{\alpha\|v\|}{\|m\|}\right),\quad
-\Delta=\alpha v+\beta m,
-\qquad U_+=\operatorname{qr}_+(U+\Delta_U),\quad
-T_+=\operatorname{clip}_c\!\left[(I-U_+U_+^\top)(T+\Delta_T)\right].
+\alpha = 1 + \frac{1}{2}\min(0, q),\quad
+\beta = \max(0, q)\min\left(1, \frac{\alpha \Vert v \Vert}{\Vert m \Vert}\right),\quad
+\Delta = \alpha v + \beta m,
+\qquad U_+ = \mathrm{qr_+}(U + \Delta_U),\quad
+T_+ = \mathrm{clip_c}\left[(I - U_+ U_+^\top)(T + \Delta_T)\right].
 $$
 
 `clip` 将 Frobenius 范数限制在 $c$。回缩前的一阶方向满足 $\langle g,\Delta\rangle\le0$，因为只加回与负梯度同向的历史位移。有限步和斜度截幅会影响实际损失。普通提交后记录投到新基底切空间的实际位移。
@@ -99,14 +99,18 @@ $$
    $$
 
    这一步只移出 $a$、换入 $b$。对候选做 QR 数值校正并评分。一般最多试 8 个，二维秩一只需试 1 个。存在胜者时，提交原损失最低的候选。
-3. 所有换组候选落选时，只修原损失最低的有限候选。$X=\delta W$ 表示两条轴允许的行空间移动，$Y=X+\delta T$。两块都在 $W$ 的正交补内，因此投影微分中的两个块正交。记 $G_W,G_T$ 为候选上乘过步长的梯度，其中 $G_T$ 已投到 $W$ 的正交补。用 $\Pi$ 表示对允许行空间方向的正交投影。这些方向形如 $-a\xi^\top U+\zeta p^\top$，其中 $\xi\in\operatorname{col}(U)\cap a^\perp$，$\zeta\in\operatorname{col}(U)^\perp\cap b^\perp$。
+3. 所有换组候选落选时，只修原损失最低的有限候选。$X=\delta W$ 表示两条轴允许的行空间移动，$Y=X+\delta T$。两块都在 $W$ 的正交补内，因此投影微分中的两个块正交。记 $G_W,G_T$ 为候选上乘过步长的梯度，其中 $G_T$ 已投到 $W$ 的正交补。用 $\Pi$ 表示对允许行空间方向的正交投影。这些方向形如 $-a\xi^\top U+\zeta p^\top$，其中 $\xi\in\mathrm{col}(U)\cap a^\perp$，$\zeta\in\mathrm{col}(U)^\perp\cap b^\perp$。
 
    $$
-   \begin{gathered}
-   \delta P=YW^\top+WX^\top,\qquad \|\delta P\|_F^2=\|X\|_F^2+\|Y\|_F^2,\\
-   X_0=\Pi G_W,\qquad \rho^2=\|X_0\|_F^2+\|X_0+G_T\|_F^2,\qquad K=\Pi(G_W-G_T),\\
-   (X,Y)=-\rho\,\frac{(K,G_T)}{\sqrt{\|K\|_F^2+\|G_T\|_F^2}},\qquad \delta T=Y-X.
-   \end{gathered}
+   \delta P = YW^\top + WX^\top,\qquad \Vert \delta P \Vert_F^2 = \Vert X \Vert_F^2 + \Vert Y \Vert_F^2,
+   $$
+
+   $$
+   X_0 = \Pi G_W,\qquad \rho^2 = \Vert X_0 \Vert_F^2 + \Vert X_0 + G_T \Vert_F^2,\qquad K = \Pi(G_W - G_T),
+   $$
+
+   $$
+   (X, Y) = -\rho \frac{(K, G_T)}{\sqrt{\Vert K \Vert_F^2 + \Vert G_T \Vert_F^2}},\qquad \delta T = Y - X.
    $$
 
    $\rho$ 是原联合步限幅前的一阶投影位移预算。损失的一阶变化为 $\langle K,X\rangle+\langle G_T,Y\rangle$，上式由柯西–施瓦茨不等式给出同预算下的最大一阶下降。纯正交模式使用 $Y=X$ 的受限轴向更新。更新两条轴后，把斜度搬到新行空间对应的坐标，再做 QR 与限幅。
@@ -120,7 +124,7 @@ Ld 在 `(n, 4)`、秩二的 CPU `float64` 完整拟合中可为内置 `hsic` 和
 
 开启探针的解析完整拟合从第 12 次更新开始检查提交前后的参数 Frobenius 位移。连续两步低于 `2e-4` 时，结束局部更新并进入同一个末态验收。该检查直接使用实际参数位移，额外目标调用为零。
 
-设 $X$ 为中心化观测，用一次协方差特征分解得到 $W=(X^\top X/n)^{-1/2}$ 及 $W^{-1}$。在 $Z=XW$ 上沿十条单位射线计算实部频域曲率 $R_m$。在单位 Frobenius 范数的对称零迹矩阵中最小化 $\sum_m\|[D,R_m]\|_F^2$，取 $D$ 的上二阶特征子空间 $Q_+$，映回秩二投影 $P_0=(WQ_+)(W^{-1}Q_+)^\top$。用闭式平分线回缩将斜度限制在可行范围内。首候选落选时，将相同曲率通过 $W^{-1}(R_m-I)W^{-1}$ 映回原坐标，按原方法求一个正对合尺度的后备候选。用实际待提交分解的原目标评分，接受第一个几何有效且评分有限的严格降损候选。现行解的评分非有限时，可接受有限候选。末态评分至多三次前向。
+设 $X$ 为中心化观测，用一次协方差特征分解得到 $W=(X^\top X/n)^{-1/2}$ 及 $W^{-1}$。在 $Z=XW$ 上沿十条单位射线计算实部频域曲率 $R_m$。在单位 Frobenius 范数的对称零迹矩阵中最小化 $\sum_m \Vert [D, R_m] \Vert_F^2$，取 $D$ 的上二阶特征子空间 $Q_+$，映回秩二投影 $P_0=(WQ_+)(W^{-1}Q_+)^\top$。用闭式平分线回缩将斜度限制在可行范围内。首候选落选时，将相同曲率通过 $W^{-1}(R_m-I)W^{-1}$ 映回原坐标，按原方法求一个正对合尺度的后备候选。用实际待提交分解的原目标评分，接受第一个几何有效且评分有限的严格降损候选。现行解的评分非有限时，可接受有限候选。末态评分至多三次前向。
 
 ## LdEs · 刚度松弛与零斜度换组
 

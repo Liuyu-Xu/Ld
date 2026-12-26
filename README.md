@@ -141,30 +141,26 @@ Timings are measured on single-threaded CPU (`float64`) after warmup with rotate
 
 | Method | Archive Fails | Mean NMSE | Median NMSE | Median ms | Replay Fails | Mean NMSE | Median NMSE | Median ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Ld | 0/121 | 0.009669 | 0.007688 | 222.08 | 1/600 | 0.010309 | 0.006703 | 219.18 |
-| LdEs | 0/121 | 0.008629 | 0.007244 | 162.51 | 0/600 | 0.007669 | 0.006251 | 162.13 |
-| **LdE** | **0/121** | **0.004574** | **0.003007** | **14.50** | 1/600 | **0.005107** | **0.002659** | **15.48** |
-| RP1–RADICAL | 1/121 | 0.022236 | 0.011977 | 62.70 | 21/600 | 0.017168 | 0.009169 | 21.20 |
-| FastICA + Original Loss | 0/121 | 0.015170 | 0.011977 | 67.67 | 17/600 | 0.011188 | 0.009169 | 16.06 |
-| MISA-GP (10 starts) | 100/121 | 0.834724 | 0.998238 | 8,179.97 | — | — | — | — |
+| Ld | 0/121 | 0.009669 | 0.007688 | 139.73 | 1/600 | 0.010309 | 0.006703 | 70.40 |
+| LdEs | 0/121 | 0.008629 | 0.007244 | 93.77 | 0/600 | 0.007669 | 0.006251 | 50.00 |
+| **LdE** | **0/121** | **0.004574** | **0.003007** | **7.09** | 1/600 | **0.005107** | **0.002659** | 5.01 |
+| RP1–RADICAL | 1/121 | 0.022236 | 0.011977 | 29.84 | 21/600 | 0.017168 | 0.009169 | 6.64 |
+| FastICA + Original Loss | 0/121 | 0.015170 | 0.011977 | 32.93 | 17/600 | 0.011188 | 0.009169 | **4.96** |
+| MISA-GP (10 starts) | 100/121 | 0.834724 | 0.998238 | 4,639.09 | — | — | — | — |
 
-Relative to the pre-volume `LdE`, mean NMSE dropped by **47.29%** on the archive panel and **32.90%** on the replay panel. The sole replay exceedance occurs on noisy 256-row spherical data (seed `9178`: `0.060590` vs threshold `0.05`). On replay, `LdE` achieves median NMSE `0.001179` (ITE clean) and `0.005458` (ITE noisy) vs `LdEs`'s `0.005275` and `0.009957`, while `LdEs` has slightly lower median NMSE on spherical data. Pairwise, `LdE` is faster than both `Ld` and `LdEs` on all 241 timed inputs, and faster than FastICA + Original Loss on `56/60` ITE replay inputs and `1/60` spherical replay inputs.
+Measured on 2026-12-26 with the refactored standalone `LdE` (`float64`, single-threaded CPU, PyTorch `2.10.0+cu128`). All 721 holdout NMSEs match the frozen volume-mode solver within `1e-15` (max diff `9.71e-17`), while lazy device caching and sync-free clipping cut median latency to **7.09 ms** (archive, **91.36%** faster than `LdEs`) and **5.01 ms** (replay, **88.63%** faster than `LdEs`, P95 **10.55 ms** vs `300.66 ms` for FastICA + Original Loss). The sole replay exceedance occurs on noisy 256-row spherical data (seed `9178`: `0.060590` vs threshold `0.05`). Pairwise, `LdE` is faster than `Ld` and `LdEs` on all `241/241` timed inputs, and faster than FastICA + Original Loss on `92/121` archive inputs, `56/60` ITE replay inputs, and `0/60` spherical replay inputs.
+
+On fixed **6D / 8D** spherical ISA mixtures (20 starts each, `N = 4096`), `LdE` achieves `0/20` failures on both (`13.35 ms` / `17.72 ms` median vs `108.52 ms` / `118.83 ms` for `LdEs`, and lower 8D NMSE `0.0001205` vs `0.0001453`). With `groups > 1` batched parallel execution (`N = 256`), `LdE` reaches **7.48×** speedup on CPU (`G = 32`, `0.583 ms/mix`) and **62.20×** on RTX 5060 GPU (`G = 128`, `0.378 ms/mix`). See [docs/benchmarks.md](docs/benchmarks.md) for the complete 2026-12-26 per-condition, high-dimensional, and grouped scaling tables.
 
 All three external baselines are PyTorch ports whose core operators passed fixed-input numerical verification against native MATLAB (`< 1e-9`), though none matches native MATLAB end-to-end across all projections within `1e-6` modulo branch swap. These timings and rankings apply strictly to the PyTorch implementations on the fixed 4D development panels.
 
 ## Running & Reproducing
 
-The `ld` package depends only on PyTorch (`src/ld/lde.py` is standalone and only imports `torch`). Full tests and benchmark scripts additionally require NumPy, SciPy, and the local experiment datasets. Run from the repository root:
+The `ld` package depends only on PyTorch ([lde.py](src/ld/lde.py) is standalone and only imports `torch`). Full tests and benchmark scripts additionally require NumPy, SciPy, and the local experiment datasets (kept outside the public repository). Run from the repository root:
 
 ```powershell
 $env:PYTHONPATH = 'src;.'
 python -B -m unittest discover -s tests
 ```
 
-Local benchmark archives are stored separately. The 2026-12-14 [detailed breakdown](results/torch_six_volume/report.md), [interactive report](results/torch_six_volume/report.html), and [reproduction steps](results/torch_six_volume/reproduce.md) record the unified six-method comparison for the volume-mode + unit-response `LdE` core; subsequent updates wrapped `LdE` into a standalone `BatchNorm`-style `__init__` / `forward` layer with lazy per-device `float64` caches, sync-free clipping, and optional `groups > 1` batched execution while preserving numerical equivalence. To re-validate existing benchmark outputs, run:
-
-```powershell
-python -B -m experiments.static_isa.report_torch_six
-```
-
-Earlier archives—including the 2026-12-13 [unified PyTorch comparison](results/torch_six/report.md) and [native baseline comparison](results/lde_six/report.md) (with 6D/8D fixed mixtures), plus the [LdEs ablation](results/ldes_exchange_turn/report.md) and [experiment log](experiment-plan.md)—retain their original protocols.
+See [docs/benchmarks.md](docs/benchmarks.md) for complete 2026-12-26 benchmark tables and local reproduction commands, and [docs/lde.md](docs/lde.md) for `LdE` mathematical derivations, limits, and legacy checkpoint migration.

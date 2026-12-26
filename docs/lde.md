@@ -1,8 +1,8 @@
 # LdE 单次体积模态与单位响应
 
-[正式实现](../src/ld/lde.py) · [旧权重转换](../tools/migrate_lde.py) · [试验口径 (中)](../README.zh-CN.md#统一-pytorch-对比) · [Benchmark (EN)](../README.md#unified-pytorch-comparison)
+[正式实现](../src/ld/lde.py) · [旧权重转换](../tools/migrate_lde.py) · [试验基准](benchmarks.md) · [README (中)](../README.zh-CN.md#统一-pytorch-对比) · [README (EN)](../README.md#unified-pytorch-comparison)
 
-2026 年 12 月 14 日迁移自 `lde-unit-design/lde_volume.py`（冻结文件 SHA-256 为 `7d899f1e731fd8006736f757608a5b2dbf79c055433090daafe47e4ede4d81c7`）。2026 年 12 月 24–26 日将 [lde.py](../src/ld/lde.py) 重构为**仅导入 `torch` 的单文件独立组件**：采用标准 PyTorch `BatchNorm` 风格的纯 `__init__` / `forward` 接口（移除 `fit_`，将 `theta` 由 `nn.Parameter` 改为 `register_buffer`，仅保留多次复用的 `_white` 与 `_response` 两个子函数），并合入按设备懒加载的 `float64` 静态几何/组合表缓存、无同步纯张量斜度裁剪与可选 `groups > 1` 3D 批量并行求解，核心数学逻辑与单混合投影结果保持逐位一致。
+2026 年 12 月 14 日迁移自 `lde-unit-design/lde_volume.py`（冻结文件 SHA-256 为 `7d899f1e731fd8006736f757608a5b2dbf79c055433090daafe47e4ede4d81c7`）。2026 年 12 月 24–26 日将 [lde.py](../src/ld/lde.py) 重构为**仅导入 `torch` 的单文件独立组件**：采用标准 PyTorch `BatchNorm` 风格的纯 `__init__` / `forward` 接口（移除 `fit_`，将 `theta` 由 `nn.Parameter` 改为 `register_buffer`，仅保留多次复用的 `_white` 与 `_response` 两个子函数），并合入按设备懒加载的 `float64` 静态几何/组合表缓存、无同步纯张量斜度裁剪与可选 `groups > 1` 3D 批量并行求解；721 例四维开发面板留出 NMSE 与冻结版最大绝对差为 `9.71e-17`（双精度舍入容差内一致）。
 
 ## 调用与权重
 
@@ -101,6 +101,6 @@ $$
 
 ## 验证与适用范围
 
-[组件测试](../tests/test_lde.py)覆盖有序矩张量与压缩谱的一致性、未压缩特征自动微分、局部刚度恒等式、首步驻点、两环乘积精确恢复、坐标等变性、接口、旧权重与异常回滚。等秩以 $P$ 或 $I-P$ 取较小差异，不等秩固定方向。
+本地组件测试（`tests/test_lde.py`）覆盖有序矩张量与压缩谱的一致性、未压缩特征自动微分、局部刚度恒等式、首步驻点、两环乘积精确恢复、坐标等变性、接口、旧权重与异常回滚。等秩以 $P$ 或 $I-P$ 取较小差异，不等秩固定方向。
 
 物理解释对应整体变形、局部内力与刚度。局部正定只保证冻结二次模型有唯一解，没有全局非线性目标单调下降或留出误差逐步下降的保证。弱信号、高维小样本和近高斯块可能导致初始错组，也可能使校正损伤原本较好的结果。四维固定开发面板的重跑用于迁移回归与方法对比。
